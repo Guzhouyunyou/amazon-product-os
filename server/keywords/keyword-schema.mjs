@@ -20,6 +20,13 @@ export function runKeywordMigrations(db) {
     ["performance_status", "TEXT NOT NULL DEFAULT 'not_tested'"],
     ["last_classified_at", "TEXT NOT NULL DEFAULT ''"],
     ["updated_at", "TEXT NOT NULL DEFAULT ''"],
+    ["semantic_priority_score", "REAL NOT NULL DEFAULT 0"],
+    ["market_opportunity_score", "REAL"],
+    ["competitor_validation_score", "REAL"],
+    ["market_data_coverage", "REAL NOT NULL DEFAULT 0"],
+    ["latest_market_snapshot_id", "INTEGER"],
+    ["score_version", "TEXT NOT NULL DEFAULT ''"],
+    ["score_updated_at", "TEXT NOT NULL DEFAULT ''"],
   ].forEach(([column, definition]) => ensureColumn(db, "keywords", column, definition));
 
   db.exec(`
@@ -69,6 +76,123 @@ export function runKeywordMigrations(db) {
     CREATE INDEX IF NOT EXISTS idx_keyword_classifications_product_review ON keyword_classifications(product_id, review_status, is_current);
     CREATE INDEX IF NOT EXISTS idx_keyword_classifications_run ON keyword_classifications(run_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_classifications_current ON keyword_classifications(keyword_id) WHERE is_current = 1;
+
+    CREATE TABLE IF NOT EXISTS keyword_import_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      report_type TEXT NOT NULL,
+      marketplace TEXT NOT NULL,
+      source_asin TEXT NOT NULL DEFAULT '',
+      period_type TEXT NOT NULL DEFAULT 'rolling_30d',
+      period_start TEXT NOT NULL DEFAULT '',
+      period_end TEXT NOT NULL DEFAULT '',
+      captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      original_filename TEXT NOT NULL DEFAULT '',
+      selected_sheet TEXT NOT NULL DEFAULT '',
+      file_sha256 TEXT NOT NULL,
+      import_mode TEXT NOT NULL DEFAULT 'update',
+      status TEXT NOT NULL DEFAULT 'pending',
+      total_rows INTEGER NOT NULL DEFAULT 0,
+      valid_rows INTEGER NOT NULL DEFAULT 0,
+      created_keywords INTEGER NOT NULL DEFAULT 0,
+      updated_keywords INTEGER NOT NULL DEFAULT 0,
+      market_snapshots INTEGER NOT NULL DEFAULT 0,
+      asin_snapshots INTEGER NOT NULL DEFAULT 0,
+      skipped_rows INTEGER NOT NULL DEFAULT 0,
+      failed_rows INTEGER NOT NULL DEFAULT 0,
+      warning_count INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      completed_at TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY(product_id) REFERENCES products(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keyword_import_batches_product
+      ON keyword_import_batches(product_id, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_import_batches_file
+      ON keyword_import_batches(product_id, file_sha256);
+
+    CREATE TABLE IF NOT EXISTS keyword_market_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      keyword_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      batch_id INTEGER NOT NULL,
+      marketplace TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'seller_sprite',
+      period_type TEXT NOT NULL DEFAULT 'rolling_30d',
+      period_start TEXT NOT NULL DEFAULT '',
+      period_end TEXT NOT NULL DEFAULT '',
+      captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      source_translation_zh TEXT NOT NULL DEFAULT '',
+      aba_weekly_rank INTEGER,
+      monthly_search_volume INTEGER,
+      monthly_purchase_count INTEGER,
+      search_to_purchase_rate REAL,
+      monthly_impressions INTEGER,
+      monthly_clicks INTEGER,
+      market_ctr REAL,
+      spr_8d INTEGER,
+      title_density INTEGER,
+      product_count INTEGER,
+      demand_supply_ratio REAL,
+      advertising_competitor_count_7d INTEGER,
+      top3_click_share REAL,
+      top3_conversion_share REAL,
+      ppc_phrase_bid REAL,
+      ppc_bid_min REAL,
+      ppc_bid_max REAL,
+      top10_asins_json TEXT NOT NULL DEFAULT '[]',
+      data_coverage REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(keyword_id) REFERENCES keywords(id),
+      FOREIGN KEY(product_id) REFERENCES products(id),
+      FOREIGN KEY(batch_id) REFERENCES keyword_import_batches(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keyword_market_latest
+      ON keyword_market_snapshots(keyword_id, period_end DESC, captured_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_keyword_market_product_period
+      ON keyword_market_snapshots(product_id, marketplace, period_end DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_market_period_unique
+      ON keyword_market_snapshots(keyword_id, source, marketplace, period_end);
+
+    CREATE TABLE IF NOT EXISTS keyword_asin_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      keyword_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      batch_id INTEGER NOT NULL,
+      marketplace TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'seller_sprite',
+      source_asin TEXT NOT NULL,
+      period_type TEXT NOT NULL DEFAULT 'rolling_30d',
+      period_start TEXT NOT NULL DEFAULT '',
+      period_end TEXT NOT NULL DEFAULT '',
+      captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      asin_traffic_share REAL,
+      asin_estimated_weekly_exposure INTEGER,
+      asin_keyword_type TEXT NOT NULL DEFAULT '',
+      asin_conversion_effect_raw TEXT NOT NULL DEFAULT '',
+      asin_traffic_channels_json TEXT NOT NULL DEFAULT '[]',
+      asin_organic_traffic_share REAL,
+      asin_ad_traffic_share REAL,
+      asin_organic_rank INTEGER,
+      asin_organic_rank_status TEXT NOT NULL DEFAULT 'unknown',
+      asin_organic_rank_page TEXT NOT NULL DEFAULT '',
+      asin_organic_rank_updated_raw TEXT NOT NULL DEFAULT '',
+      asin_ad_rank INTEGER,
+      asin_ad_rank_status TEXT NOT NULL DEFAULT 'unknown',
+      asin_ad_rank_page TEXT NOT NULL DEFAULT '',
+      asin_ad_rank_updated_raw TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(keyword_id) REFERENCES keywords(id),
+      FOREIGN KEY(product_id) REFERENCES products(id),
+      FOREIGN KEY(batch_id) REFERENCES keyword_import_batches(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keyword_asin_latest
+      ON keyword_asin_snapshots(keyword_id, source_asin, period_end DESC, captured_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_keyword_asin_product
+      ON keyword_asin_snapshots(product_id, source_asin, period_end DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_asin_period_unique
+      ON keyword_asin_snapshots(keyword_id, source_asin, source, period_end);
   `);
 
   [
@@ -81,11 +205,19 @@ export function runKeywordMigrations(db) {
     ["input_tokens", "INTEGER NOT NULL DEFAULT 0"], ["output_tokens", "INTEGER NOT NULL DEFAULT 0"],
     ["total_tokens", "INTEGER NOT NULL DEFAULT 0"], ["context_version", "INTEGER NOT NULL DEFAULT 0"],
     ["ai_translation_zh", "TEXT NOT NULL DEFAULT ''"],
+    ["ai_market_note", "TEXT NOT NULL DEFAULT ''"],
   ].forEach(([column, definition]) => ensureColumn(db, "keyword_classifications", column, definition));
 
   const rows = db.prepare("SELECT id, keyword, created_at, normalized_keyword, token_count, updated_at FROM keywords").all();
   const update = db.prepare("UPDATE keywords SET normalized_keyword = ?, token_count = ?, updated_at = ? WHERE id = ?");
   transaction(db, () => rows.forEach((row) => update.run(normalizeKeyword(row.keyword), tokenCount(row.keyword), row.updated_at || row.created_at || "", row.id)));
+
+  db.prepare(`UPDATE keywords SET
+    semantic_priority_score = research_priority_score,
+    market_data_coverage = 0,
+    score_version = 'kw-priority-v1-legacy',
+    score_updated_at = COALESCE(NULLIF(updated_at, ''), NULLIF(created_at, ''), '')
+    WHERE score_version = ''`).run();
 }
 
 export function getKeywordDuplicatePreview(db) {
