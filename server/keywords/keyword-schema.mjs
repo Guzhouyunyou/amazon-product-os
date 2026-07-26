@@ -53,7 +53,7 @@ export function runKeywordMigrations(db) {
       ai_relevance_level INTEGER NOT NULL, ai_purchase_intent_level INTEGER NOT NULL,
       ai_product_fit TEXT NOT NULL, ai_ad_role TEXT NOT NULL, ai_negative_level TEXT NOT NULL,
       ai_roots_json TEXT NOT NULL DEFAULT '[]', ai_confidence REAL NOT NULL DEFAULT 0,
-      ai_reason TEXT NOT NULL DEFAULT '', ai_review_required INTEGER NOT NULL DEFAULT 1,
+      ai_reason TEXT NOT NULL DEFAULT '', ai_translation_zh TEXT NOT NULL DEFAULT '', ai_review_required INTEGER NOT NULL DEFAULT 1,
       final_primary_category TEXT, final_subcategories_json TEXT, final_relevance_level INTEGER,
       final_purchase_intent_level INTEGER, final_product_fit TEXT, final_ad_role TEXT, final_negative_level TEXT,
       review_status TEXT NOT NULL DEFAULT 'pending_review', manual_override INTEGER NOT NULL DEFAULT 0,
@@ -80,6 +80,7 @@ export function runKeywordMigrations(db) {
     ["provider", "TEXT NOT NULL DEFAULT 'mock'"], ["request_id", "TEXT NOT NULL DEFAULT ''"],
     ["input_tokens", "INTEGER NOT NULL DEFAULT 0"], ["output_tokens", "INTEGER NOT NULL DEFAULT 0"],
     ["total_tokens", "INTEGER NOT NULL DEFAULT 0"], ["context_version", "INTEGER NOT NULL DEFAULT 0"],
+    ["ai_translation_zh", "TEXT NOT NULL DEFAULT ''"],
   ].forEach(([column, definition]) => ensureColumn(db, "keyword_classifications", column, definition));
 
   const rows = db.prepare("SELECT id, keyword, created_at, normalized_keyword, token_count, updated_at FROM keywords").all();

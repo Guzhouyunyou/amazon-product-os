@@ -1,12 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import express from "express";
 import path from "node:path";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { runKeywordMigrations } from "./keywords/keyword-schema.mjs";
 import { installKeywordRoutes } from "./keywords/keyword-routes.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const envPath = path.resolve(__dirname, "../.env");
+if (existsSync(envPath)) process.loadEnvFile(envPath);
 const databasePath = process.env.AMAZON_PRODUCT_OS_DB_PATH || path.resolve(__dirname, "../data/amazon-product-os.sqlite");
 const dataDir = path.dirname(databasePath);
 mkdirSync(dataDir, { recursive: true });

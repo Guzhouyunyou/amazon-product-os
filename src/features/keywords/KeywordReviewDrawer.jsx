@@ -121,6 +121,14 @@ export default function KeywordReviewDrawer({
             <h3>原始关键词资料</h3>
             <dl className="keyword-definition-grid">
               <div>
+                <dt>原始关键词</dt>
+                <dd>{row.keyword}</dd>
+              </div>
+              <div>
+                <dt>中文释义</dt>
+                <dd>{classification?.ai_translation_zh || "未生成"}</dd>
+              </div>
+              <div>
                 <dt>搜索量 / 档位</dt>
                 <dd>
                   {number(row.search_volume)} / {text(row.search_volume_tier)}

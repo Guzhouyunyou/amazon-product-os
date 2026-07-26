@@ -1,6 +1,7 @@
 @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap');
 
 :root { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", sans-serif; color: #1b1a1f; background: #fff; }
+.keyword-header-hint { cursor: help; outline: none; }.keyword-header-hint:focus-visible { color: #5d2ad2; text-decoration: underline dotted; }.keyword-header-tooltip { position: fixed; z-index: 80; width: min(350px, calc(100vw - 24px)); padding: 10px 12px; border: 1px solid #d7c9f3; border-radius: 7px; background: #fff; box-shadow: 0 10px 26px #27184a2a; color: #4b4353; font-size: 11px; line-height: 1.6; pointer-events: none; transform: translate(-50%, -100%); white-space: pre-line; }.keyword-header-tooltip b, .keyword-header-tooltip span { display: block; }.keyword-header-tooltip b { margin-bottom: 4px; color: #5d2ad2; font-size: 12px; }
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 1120px; min-height: 100vh; background: #fff; }
 button, input, textarea, select { font: inherit; }

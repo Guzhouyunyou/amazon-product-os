@@ -40,7 +40,7 @@ async function main() {
   const baseUrl = `http://127.0.0.1:${port}`;
   const processHandle = spawn(process.execPath, ["server/server.mjs"], {
     cwd: rootDir,
-    env: { ...process.env, AMAZON_PRODUCT_OS_DB_PATH: databasePath, PORT: String(port) },
+    env: { ...process.env, AMAZON_PRODUCT_OS_DB_PATH: databasePath, PORT: String(port), KEYWORD_CLASSIFIER_PROVIDER: "mock" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let serverOutput = "";
@@ -70,6 +70,7 @@ async function main() {
     const runId = analyzed.body.runId;
     const firstRun = await request(baseUrl, `/api/keyword-runs/${runId}?productId=${product.id}`);
     assert.equal(firstRun.body.classifications[0].ai_primary_category, "attribute_exact");
+    assert.equal(firstRun.body.classifications[0].ai_translation_zh, "黑色亚克力卡牌展示架");
     assert.equal((await request(baseUrl, `/api/keyword-runs/${runId}?productId=${otherProduct.id}`)).response.status, 404);
 
     const accepted = await request(baseUrl, `/api/keywords/${keywordId}/classification/accept`, { method: "POST", body: JSON.stringify({ reviewer: "测试员" }) });

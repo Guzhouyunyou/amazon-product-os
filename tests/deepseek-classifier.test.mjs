@@ -8,7 +8,7 @@ const keywords = [{ id: 1, keyword: "card display stand" }, { id: 2, keyword: "c
 const product = { id: 7, name: "卡牌展示架", category: "Display Stands" };
 const context = { standard_name: "Trading card display stand", product_form: "Desktop acrylic stand", core_functions: ["display cards"], unsupported_functions: ["storage"] };
 const roots = { product: ["card display stand"], object: ["card"], material: [], color: [], structure: [], quantity: [], size: [], scenario: [], audience: [], function: ["display"], brand: [] };
-const item = (keyword, changes = {}) => ({ keyword_id: keyword.id, keyword: keyword.keyword, primary_category: "core_exact", subcategories: ["product", "display"], relevance_level: 5, purchase_intent_level: 5, product_fit: "exact", ad_role: "core_conversion", negative_level: "none", roots, confidence: 0.95, review_required: false, reason: "关键词直接指向当前卡牌展示架。", ...changes });
+const item = (keyword, changes = {}) => ({ keyword_id: keyword.id, keyword: keyword.keyword, translation_zh: "卡牌展示架", primary_category: "core_exact", subcategories: ["product", "display"], relevance_level: 5, purchase_intent_level: 5, product_fit: "exact", ad_role: "core_conversion", negative_level: "none", roots, confidence: 0.95, review_required: false, reason: "关键词直接指向当前卡牌展示架。", ...changes });
 const config = (overrides = {}) => ({ ...getKeywordClassifierConfig({ KEYWORD_CLASSIFIER_PROVIDER: "deepseek", DEEPSEEK_API_KEY: "test-secret-key", DEEPSEEK_MAX_RETRIES: "0" }), ...overrides });
 const response = (content, extra = {}) => ({ choices: [{ finish_reason: "stop", message: { content } }], usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 }, _request_id: "req-test", ...extra });
 const classifierFor = (steps, overrides = {}) => {
@@ -20,7 +20,30 @@ const classifierFor = (steps, overrides = {}) => {
 test("DeepSeek 分类器解析合法 JSON 并仅读取 content", async () => {
   const testCase = classifierFor([response(JSON.stringify({ items: keywords.map((keyword) => item(keyword)) }))]);
   const result = await testCase.classifier.classifyKeywords({ product, context, keywords });
-  assert.equal(result.items.length, 2); assert.equal(result.invalid.length, 0); assert.equal(result.usage.totalTokens, 20); assert.equal(result.requestId, "req-test");
+  assert.equal(result.items.length, 2); assert.equal(result.invalid.length, 0); assert.equal(result.items[0].translationZh, "卡牌展示架"); assert.equal(result.usage.totalTokens, 20); assert.equal(result.requestId, "req-test");
+});
+
+test("DeepSeek 中文释义缺失或超长不会阻断分类保存", async () => {
+  const tooLong = "卡".repeat(81);
+  const testCase = classifierFor([response(JSON.stringify({ items: [item(keywords[0], { translation_zh: undefined }), item(keywords[1], { translation_zh: tooLong })] }))]);
+  const result = await testCase.classifier.classifyKeywords({ product, context, keywords });
+  assert.equal(result.items.length, 2); assert.equal(result.invalid.length, 0);
+  assert.deepEqual(result.items.map((entry) => entry.translationZh), ["", ""]);
+});
+
+test("DeepSeek 缺失空词根时补全为空数组，但仍拒绝未知词根", async () => {
+  const partialRoots = { product: ["card display stand"], object: ["card"], function: ["display"] };
+  const valid = classifierFor([response(JSON.stringify({ items: [item(keywords[0], { roots: partialRoots })] }))]);
+  const validResult = await valid.classifier.classifyKeywords({ product, context, keywords: [keywords[0]] });
+  assert.equal(validResult.items.length, 1);
+  assert.deepEqual(validResult.items[0].roots.material, []);
+  assert.deepEqual(validResult.items[0].roots.brand, []);
+
+  const invalid = classifierFor([response(JSON.stringify({ items: [item(keywords[0], { roots: { ...partialRoots, unknown_root: [] } })] }))]);
+  const invalidResult = await invalid.classifier.classifyKeywords({ product, context, keywords: [keywords[0]] });
+  assert.equal(invalidResult.items.length, 0);
+  assert.equal(invalidResult.invalid.length, 1);
+  assert.equal(invalidResult.invalid[0].reason, "模型返回的词根结构不符合规范。");
 });
 
 test("DeepSeek 无效输出被安全拦截而非保存", async () => {
@@ -43,6 +66,7 @@ test("DeepSeek 将未知 ID、重复 ID、字段缺失、无效枚举和越界�
   const testCase = classifierFor([response(JSON.stringify({ items: malformed }))]);
   const result = await testCase.classifier.classifyKeywords({ product, context, keywords });
   assert.equal(result.items.length, 1); assert.ok(result.invalid.length >= 4);
+  assert.ok(result.invalid.some((entry) => entry.reason === "模型返回了无效分类枚举。"));
 });
 
 test("DeepSeek 部分合法结果保留，并标记缺失项目", async () => {

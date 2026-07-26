@@ -1,3 +1,6 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createKeywordClassifier } from "./classifier-provider.mjs";
 import { getKeywordClassifierConfig, publicClassifierConfig, ClassifierConfigurationError } from "./classifier-config.mjs";
 import {
@@ -14,6 +17,18 @@ const CONTEXT_ARRAY_FIELDS = [
 ];
 const MAX_BATCH_SIZE = 40;
 const MAX_KEYWORD_LENGTH = 200;
+const DEEPSEEK_MODELS = new Set(["deepseek-v4-flash", "deepseek-v4-pro"]);
+const envFilePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env");
+
+function persistDeepSeekModel(model) {
+  const current = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : "";
+  const line = `DEEPSEEK_MODEL=${model}`;
+  const next = /^DEEPSEEK_MODEL=.*$/m.test(current)
+    ? current.replace(/^DEEPSEEK_MODEL=.*$/m, line)
+    : `${current.trimEnd()}${current.trimEnd() ? "\n" : ""}${line}\n`;
+  writeFileSync(envFilePath, next, "utf8");
+  process.env.DEEPSEEK_MODEL = model;
+}
 
 function transaction(db, callback) {
   db.exec("BEGIN");
@@ -125,9 +140,22 @@ async function classifyInBatches({ classifier, product, context, keywords }) {
 }
 
 export function installKeywordRoutes({ app, db, classifier: suppliedClassifier } = {}) {
-  const classifier = suppliedClassifier || createKeywordClassifier({ config: getKeywordClassifierConfig() });
-  const classifierPublicConfig = publicClassifierConfig(classifier.config);
-  app.get("/api/keyword-classifier", (_req, res) => res.json({ classifier: classifierPublicConfig }));
+  let classifier = suppliedClassifier || createKeywordClassifier({ config: getKeywordClassifierConfig() });
+  const classifierPublicConfig = () => publicClassifierConfig(classifier.config);
+  app.get("/api/keyword-classifier", (_req, res) => res.json({ classifier: classifierPublicConfig() }));
+  app.put("/api/keyword-classifier/model", (req, res) => {
+    const model = String(req.body?.model || "").trim();
+    if (!DEEPSEEK_MODELS.has(model)) return res.status(400).json({ error: "仅支持切换至 deepseek-v4-flash 或 deepseek-v4-pro。" });
+    const config = getKeywordClassifierConfig();
+    if (config.provider !== "deepseek") return res.status(400).json({ error: "请先将 KEYWORD_CLASSIFIER_PROVIDER 配置为 deepseek。" });
+    try {
+      persistDeepSeekModel(model);
+      classifier = createKeywordClassifier({ config: getKeywordClassifierConfig() });
+      res.json({ classifier: classifierPublicConfig() });
+    } catch {
+      res.status(500).json({ error: "模型配置保存失败，请检查本地 .env 文件权限。" });
+    }
+  });
   app.get("/api/products/:productId/keyword-context", (req, res) => {
     const product = productOr404(db, req.params.productId, res);
     if (!product) return;
@@ -211,7 +239,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
       rejected: rows.filter((item) => item.classification?.review_status === "rejected").length,
     };
     const recentRuns = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? ORDER BY id DESC LIMIT 20").all(product.id).map(toPublicRun);
-    res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, classifier: classifierPublicConfig, adAggregation: { available: true, source: "ad_search_terms" } });
+    res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, classifier: classifierPublicConfig(), adAggregation: { available: true, source: "ad_search_terms" } });
   });
 
   app.post("/api/products/:productId/keywords/analyze", async (req, res) => {
@@ -251,14 +279,14 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
           product_id, keyword_id, run_id, taxonomy_version, prompt_version, model, provider, request_id, input_tokens, output_tokens, total_tokens, context_version,
           ai_primary_category, ai_subcategories_json, ai_relevance_level, ai_purchase_intent_level,
           ai_product_fit, ai_ad_role, ai_negative_level, ai_roots_json, ai_confidence, ai_reason,
-          ai_review_required, input_snapshot_json, is_current
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
+          ai_translation_zh, ai_review_required, input_snapshot_json, is_current
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
         const updateKeyword = db.prepare("UPDATE keywords SET research_priority_score = ?, last_classified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
         for (const suggestion of chunk) {
           const keyword = keywordById.get(suggestion.keywordId);
           clearCurrent.run(keyword.id);
           const priority = calculateResearchPriorityScore({ primaryCategory: suggestion.primaryCategory, relevanceLevel: suggestion.relevanceLevel, purchaseIntentLevel: suggestion.purchaseIntentLevel, productFit: suggestion.productFit, searchVolumeTier: tiers.get(keyword.id), competition: keyword.competition || "unknown", negativeLevel: suggestion.negativeLevel });
-          insert.run(product.id, keyword.id, runId, taxonomyVersion, promptVersion, classifier.config.model, classifier.config.provider, suggestion.audit?.requestId || "", suggestion.audit?.inputTokens || 0, suggestion.audit?.outputTokens || 0, suggestion.audit?.totalTokens || 0, Number(context.context_version || 0), suggestion.primaryCategory, JSON.stringify(suggestion.subcategories), suggestion.relevanceLevel, suggestion.purchaseIntentLevel, suggestion.productFit, suggestion.adRole, suggestion.negativeLevel, JSON.stringify(suggestion.roots), suggestion.confidence, suggestion.reason, suggestion.reviewRequired ? 1 : 0, JSON.stringify({ product: snapshot.product, context, keyword: { id: keyword.id, keyword: keyword.keyword, normalized_keyword: keyword.normalized_keyword } }));
+          insert.run(product.id, keyword.id, runId, taxonomyVersion, promptVersion, classifier.config.model, classifier.config.provider, suggestion.audit?.requestId || "", suggestion.audit?.inputTokens || 0, suggestion.audit?.outputTokens || 0, suggestion.audit?.totalTokens || 0, Number(context.context_version || 0), suggestion.primaryCategory, JSON.stringify(suggestion.subcategories), suggestion.relevanceLevel, suggestion.purchaseIntentLevel, suggestion.productFit, suggestion.adRole, suggestion.negativeLevel, JSON.stringify(suggestion.roots), suggestion.confidence, suggestion.reason, suggestion.translationZh || "", suggestion.reviewRequired ? 1 : 0, JSON.stringify({ product: snapshot.product, context, keyword: { id: keyword.id, keyword: keyword.keyword, normalized_keyword: keyword.normalized_keyword } }));
           updateKeyword.run(priority, keyword.id);
         }
       });

@@ -16,6 +16,19 @@ function result(overrides) {
   });
 }
 
+function translationFor(keyword) {
+  const text = normalizeKeyword(keyword);
+  if (text.includes("card display case")) return "卡牌展示盒／展示柜";
+  if (text.includes("card storage box")) return "卡牌收纳盒";
+  if (text.includes("business card holder")) return "商务名片夹";
+  if (text.includes("card display ideas")) return "卡牌展示灵感";
+  if (text.includes("psa card display stand")) return "PSA 卡牌展示架";
+  if (text.includes("black acrylic card display stand")) return "黑色亚克力卡牌展示架";
+  if (text.includes("acrylic card display stand")) return "亚克力卡牌展示架";
+  if (text.includes("card display stand")) return "卡牌展示架";
+  return "";
+}
+
 export function classifyKeywords({ context, keywords }) {
   const contextComplete = Boolean(context?.standard_name?.trim() && context?.product_form?.trim());
   return keywords.map((keyword) => {
@@ -37,6 +50,6 @@ export function classifyKeywords({ context, keywords }) {
     } else {
       classification = result({ reviewRequired: true });
     }
-    return { keywordId: keyword.id, ...classification, roots };
+    return { keywordId: keyword.id, ...classification, roots, translationZh: translationFor(keyword.keyword) };
   });
 }

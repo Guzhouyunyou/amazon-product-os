@@ -22,7 +22,9 @@ test("keyword migration is idempotent and duplicate preview is read-only", () =>
   runKeywordMigrations(db);
   runKeywordMigrations(db);
   const columns = db.prepare("PRAGMA table_info(keywords)").all().map((item) => item.name);
+  const classificationColumns = db.prepare("PRAGMA table_info(keyword_classifications)").all().map((item) => item.name);
   assert.ok(columns.includes("normalized_keyword"));
+  assert.ok(classificationColumns.includes("ai_translation_zh"));
   assert.equal(db.prepare("SELECT normalized_keyword FROM keywords WHERE id = 1").get().normalized_keyword, "card display stand");
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM keywords").get().count, 2);
   db.close();
@@ -41,6 +43,7 @@ test("mock classifier is stable and follows keyword content", () => {
   assert.ok(items[0].subcategories.includes("color"));
   assert.ok(items[0].subcategories.includes("material"));
   assert.equal(items[2].purchaseIntentLevel, 1);
+  assert.deepEqual(items.map((item) => item.translationZh), ["黑色亚克力卡牌展示架", "商务名片夹", "卡牌展示灵感"]);
 });
 
 test("context responses never pass malformed raw JSON through", () => {

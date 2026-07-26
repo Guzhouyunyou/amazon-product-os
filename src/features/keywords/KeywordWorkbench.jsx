@@ -43,6 +43,45 @@ const initialFilters = {
   override: "",
   classified: "",
 };
+const fitRoleHint = `适配度
+完全适配：关键词直接描述本产品。
+高度适配：核心用途一致，但有少量条件差异。
+条件适配：需确认规格、材质、对象或功能后再投放。
+可能适配：仅存在潜在需求关联。
+不适配：产品无法满足该搜索意图。
+
+广告角色
+核心成交：最直接的产品词，优先精准投放。
+长尾成交：带材质、颜色、规格等属性的高意图词。
+引流拓量：相关但不够精准，适合低预算测试。
+探索：用于发现需求，先观察数据。
+场景扩展：围绕使用场景拓词。
+竞品拦截：品牌或竞品相关词。
+Listing 收录：主要用于自然收录，不据此直接加大广告。
+否定候选：可能应排除的低相关或低价值词。`;
+const fieldHints = {
+  searchVolume: "关键词在目标站点的月度搜索次数；未导入时显示为 —。",
+  volumeTier: "系统按当前产品关键词的搜索量相对分布划分：S 最高、A/B/C/D 依次降低；unknown 表示缺少搜索量。",
+  competitionCpc: "竞争度为导入的竞争强弱；CPC 为建议单次点击出价，仅用于广告评估，不决定语义分类。",
+  primaryCategory: "AI 基于原始英文关键词和产品上下文给出的语义归类，例如核心精准词、属性精准词、邻近类目或无关词。",
+  relevanceIntent: "R 为相关性（0–5）：与当前产品的语义贴合度；I 为购买意图（1–5）：搜索者的购买明确程度。",
+  negative: "AI 对该词的否定投放建议：无、观察、候选或强否定。它只提供建议，不会自动改变广告状态。",
+  confidence: "模型对本次分类判断的可信程度（0%–100%），不是关键词质量、搜索量或销量预测。",
+};
+function HeaderHint({ label, onShow, onHide }) {
+  return (
+    <span
+      className="keyword-header-hint"
+      tabIndex="0"
+      onMouseEnter={onShow}
+      onMouseLeave={onHide}
+      onFocus={onShow}
+      onBlur={onHide}
+    >
+      {label}
+    </span>
+  );
+}
 const selectOptions = (items) =>
   Object.entries(items).map(([value, label]) => (
     <option key={value} value={value}>
@@ -77,6 +116,7 @@ export default function KeywordWorkbench({
   const [reviewRow, setReviewRow] = useState(null);
   const [deleteRow, setDeleteRow] = useState(null);
   const [lastRefresh, setLastRefresh] = useState(null);
+  const [activeHeaderHint, setActiveHeaderHint] = useState(null);
   const [batchValue, setBatchValue] = useState({
     ad: "",
     placement: "",
@@ -84,6 +124,28 @@ export default function KeywordWorkbench({
   });
   const [busy, setBusy] = useState(false);
   const notify = onNotice || (() => {});
+  const showHeaderHint = (label, hint) => (event) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    setActiveHeaderHint({ label, hint, left: rect.left + rect.width / 2, top: rect.top - 8 });
+  };
+  const changeClassifierModel = async (event) => {
+    const model = event.target.value;
+    setBusy(true);
+    try {
+      const result = await requestJson("/api/keyword-classifier/model", {
+        method: "PUT",
+        body: { model },
+      });
+      setWorkbench((current) =>
+        current ? { ...current, classifier: result.classifier } : current,
+      );
+      notify(`已切换关键词分类模型：${model}`);
+    } catch (requestError) {
+      notify(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  };
   const load = useCallback(
     async (signal) => {
       setLoading(true);
@@ -348,6 +410,16 @@ export default function KeywordWorkbench({
           </small>
         </div>
         <div className="keyword-header-actions">
+          <select
+            aria-label="关键词分类模型"
+            value={workbench?.classifier?.model || "deepseek-v4-flash"}
+            onChange={changeClassifierModel}
+            disabled={busy || workbench?.classifier?.provider !== "deepseek"}
+            title="切换后会保存到本地 .env，并立即用于后续分析"
+          >
+            <option value="deepseek-v4-flash">DeepSeek V4 Flash</option>
+            <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
+          </select>
           <button
             className="secondary"
             onClick={() => load()}
@@ -627,14 +699,15 @@ export default function KeywordWorkbench({
                 />
               </th>
               <th>关键词</th>
-              <th>搜索量</th>
-              <th>档位</th>
-              <th>竞争 / CPC</th>
-              <th>AI 主分类</th>
-              <th>R / I</th>
-              <th>适配 / 角色</th>
-              <th>否定建议</th>
-              <th>置信度</th>
+              <th>中文释义</th>
+              <th><HeaderHint label="搜索量" onShow={showHeaderHint("搜索量", fieldHints.searchVolume)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="档位" onShow={showHeaderHint("档位", fieldHints.volumeTier)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="竞争 / CPC" onShow={showHeaderHint("竞争 / CPC", fieldHints.competitionCpc)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="AI 主分类" onShow={showHeaderHint("AI 主分类", fieldHints.primaryCategory)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="R / I" onShow={showHeaderHint("R / I", fieldHints.relevanceIntent)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="适配 / 角色" onShow={showHeaderHint("适配 / 角色", fitRoleHint)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="否定建议" onShow={showHeaderHint("否定建议", fieldHints.negative)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="置信度" onShow={showHeaderHint("置信度", fieldHints.confidence)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th>审核状态</th>
               <th>广告 / 布局</th>
               <th>操作</th>
@@ -659,6 +732,7 @@ export default function KeywordWorkbench({
                         优先级 {number(row.research_priority_score)}
                       </small>
                     </td>
+                    <td>{c?.ai_translation_zh || "—"}</td>
                     <td>{number(row.search_volume)}</td>
                     <td>{text(row.search_volume_tier)}</td>
                     <td>
@@ -735,7 +809,7 @@ export default function KeywordWorkbench({
               })
             ) : (
               <tr>
-                <td colSpan="13">
+                <td colSpan="14">
                   <div className="keyword-empty-state">
                     <Search size={26} />
                     <p>没有符合当前筛选条件的关键词。</p>
@@ -746,6 +820,16 @@ export default function KeywordWorkbench({
           </tbody>
         </table>
       </div>
+      {activeHeaderHint && (
+        <div
+          className="keyword-header-tooltip"
+          role="tooltip"
+          style={{ left: activeHeaderHint.left, top: activeHeaderHint.top }}
+        >
+          <b>{activeHeaderHint.label}</b>
+          <span>{activeHeaderHint.hint}</span>
+        </div>
+      )}
       {contextOpen && (
         <KeywordContextPanel
           productId={product.id}
