@@ -1,0 +1,364 @@
+import { createKeywordClassifier } from "./classifier-provider.mjs";
+import { getKeywordClassifierConfig, publicClassifierConfig, ClassifierConfigurationError } from "./classifier-config.mjs";
+import {
+  AD_ROLES, NEGATIVE_LEVELS, PRIMARY_CATEGORIES, PRODUCT_FITS, SUBCATEGORIES,
+  aggregateAdMetrics, calculateResearchPriorityScore, calculateVolumeTiers, contextIsComplete,
+  normalizeKeyword, parseNullableNumber, parseStringArray, tokenCount, toPublicClassification,
+  toPublicContext, toPublicRun,
+} from "./keyword-service.mjs";
+
+const CONTEXT_TEXT_FIELDS = ["standard_name", "product_form", "notes"];
+const CONTEXT_ARRAY_FIELDS = [
+  "materials", "colors", "structures", "compatible_objects", "compatible_specs", "target_audiences",
+  "use_scenarios", "core_functions", "unsupported_functions", "irrelevant_objects", "conditional_objects",
+];
+const MAX_BATCH_SIZE = 40;
+const MAX_KEYWORD_LENGTH = 200;
+
+function transaction(db, callback) {
+  db.exec("BEGIN");
+  try { const result = callback(); db.exec("COMMIT"); return result; }
+  catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+}
+
+function numericId(value) {
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function productOr404(db, productId, res) {
+  const id = numericId(productId);
+  const product = id && db.prepare("SELECT * FROM products WHERE id = ?").get(id);
+  if (!product) { res.status(404).json({ error: "未找到该产品。" }); return null; }
+  return product;
+}
+
+function getContextRow(db, productId) {
+  return db.prepare("SELECT * FROM product_keyword_contexts WHERE product_id = ?").get(productId) || null;
+}
+
+function publicContextOrDefault(db, productId) {
+  return toPublicContext(getContextRow(db, productId)) || {
+    product_id: productId, standard_name: "", product_form: "", notes: "", context_version: 0,
+    ...Object.fromEntries(CONTEXT_ARRAY_FIELDS.map((field) => [field, []])),
+  };
+}
+
+function buildContextPayload(body) {
+  const payload = {};
+  for (const field of CONTEXT_TEXT_FIELDS) {
+    const value = String(body?.[field] ?? "").trim();
+    if (value.length > 2000) throw new Error(`${field} 长度不能超过 2000 字符。`);
+    payload[field] = value;
+  }
+  for (const field of CONTEXT_ARRAY_FIELDS) {
+    const values = parseStringArray(body?.[field]);
+    if (values.length > 100 || values.some((item) => item.length > 200)) throw new Error(`${field} 包含过多或过长条目。`);
+    payload[`${field}_json`] = JSON.stringify(values);
+  }
+  return payload;
+}
+
+function classificationRecord(db, keywordId) {
+  return db.prepare("SELECT * FROM keyword_classifications WHERE keyword_id = ? AND is_current = 1").get(keywordId) || null;
+}
+
+function validateFinalFields(body, current) {
+  const next = {
+    final_primary_category: body.final_primary_category ?? current.final_primary_category ?? current.ai_primary_category,
+    final_subcategories: body.final_subcategories ?? parseStringArray(current.final_subcategories_json || current.ai_subcategories_json),
+    final_relevance_level: body.final_relevance_level ?? current.final_relevance_level ?? current.ai_relevance_level,
+    final_purchase_intent_level: body.final_purchase_intent_level ?? current.final_purchase_intent_level ?? current.ai_purchase_intent_level,
+    final_product_fit: body.final_product_fit ?? current.final_product_fit ?? current.ai_product_fit,
+    final_ad_role: body.final_ad_role ?? current.final_ad_role ?? current.ai_ad_role,
+    final_negative_level: body.final_negative_level ?? current.final_negative_level ?? current.ai_negative_level,
+  };
+  if (!PRIMARY_CATEGORIES.has(next.final_primary_category)) throw new Error("正式主分类无效。");
+  if (!Array.isArray(next.final_subcategories) || next.final_subcategories.some((item) => !SUBCATEGORIES.has(item))) throw new Error("正式子标签无效。");
+  if (!Number.isInteger(Number(next.final_relevance_level)) || Number(next.final_relevance_level) < 0 || Number(next.final_relevance_level) > 5) throw new Error("正式相关性必须在 0 到 5 之间。");
+  if (!Number.isInteger(Number(next.final_purchase_intent_level)) || Number(next.final_purchase_intent_level) < 1 || Number(next.final_purchase_intent_level) > 5) throw new Error("正式购买意图必须在 1 到 5 之间。");
+  if (!PRODUCT_FITS.has(next.final_product_fit) || !AD_ROLES.has(next.final_ad_role) || !NEGATIVE_LEVELS.has(next.final_negative_level)) throw new Error("正式分类枚举无效。");
+  return { ...next, final_subcategories_json: JSON.stringify(next.final_subcategories) };
+}
+
+function currentClassificationsForKeywords(db, keywordIds) {
+  if (!keywordIds.length) return new Map();
+  const placeholders = keywordIds.map(() => "?").join(",");
+  return new Map(db.prepare(`SELECT * FROM keyword_classifications WHERE is_current = 1 AND keyword_id IN (${placeholders})`).all(...keywordIds).map((row) => [row.keyword_id, row]));
+}
+
+function productKeywordsWithDerivedTiers(db, productId) {
+  const keywords = db.prepare("SELECT * FROM keywords WHERE product_id = ? ORDER BY id").all(productId);
+  const tiers = calculateVolumeTiers(keywords);
+  return { keywords: keywords.map((keyword) => ({ ...keyword, search_volume_tier: tiers.get(keyword.id) || "unknown" })), tiers };
+}
+
+function persistDerivedKeywordFields(db, productId) {
+  const { keywords, tiers } = productKeywordsWithDerivedTiers(db, productId);
+  const update = db.prepare("UPDATE keywords SET normalized_keyword = ?, token_count = ?, search_volume_tier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
+  transaction(db, () => keywords.forEach((keyword) => update.run(normalizeKeyword(keyword.keyword), normalizeKeyword(keyword.keyword) ? normalizeKeyword(keyword.keyword).split(" ").length : 0, tiers.get(keyword.id) || "unknown", keyword.id)));
+  return db.prepare("SELECT * FROM keywords WHERE product_id = ? ORDER BY id").all(productId);
+}
+
+function updateRun(db, runId, { status, successCount, failedCount, errorMessage = "", requestCount = 0, inputTokens = 0, outputTokens = 0, totalTokens = 0, requestIds = [] }) {
+  db.prepare("UPDATE keyword_classification_runs SET status = ?, success_count = ?, failed_count = ?, error_message = ?, request_count = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, request_ids_json = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?").run(status, successCount, failedCount, errorMessage, requestCount, inputTokens, outputTokens, totalTokens, JSON.stringify(requestIds), runId);
+}
+
+async function classifyInBatches({ classifier, product, context, keywords }) {
+  const items = []; const failures = []; const requestIds = []; let requestCount = 0; let inputTokens = 0; let outputTokens = 0; let totalTokens = 0;
+  const batchSize = Math.max(1, Number(classifier.config.batchSize || 20));
+  for (let index = 0; index < keywords.length; index += batchSize) {
+    const batch = keywords.slice(index, index + batchSize);
+    try {
+      const result = await classifier.classifyKeywords({ product, context, keywords: batch });
+      requestCount += Math.max(1, Number(result.attempts || 1)); inputTokens += Number(result.usage?.inputTokens || 0); outputTokens += Number(result.usage?.outputTokens || 0); totalTokens += Number(result.usage?.totalTokens || 0);
+      if (result.requestId) requestIds.push(String(result.requestId).slice(0, 200));
+      const audit = { requestId: result.requestId || "", inputTokens: Number(result.usage?.inputTokens || 0), outputTokens: Number(result.usage?.outputTokens || 0), totalTokens: Number(result.usage?.totalTokens || 0) };
+      items.push(...(result.items || []).map((item) => ({ ...item, audit })));
+      failures.push(...(result.invalid || []).map((item) => ({ count: 1, message: item.reason || "模型输出校验失败。" })));
+    } catch (error) {
+      const message = error instanceof ClassifierConfigurationError ? error.message : (error?.code === "deepseek_auth_failed" ? "DeepSeek 鉴权或权限配置无效。" : (error?.message || "分类请求失败。"));
+      failures.push({ count: batch.length, message });
+    }
+  }
+  return { items, failures, requestCount, inputTokens, outputTokens, totalTokens, requestIds };
+}
+
+export function installKeywordRoutes({ app, db, classifier: suppliedClassifier } = {}) {
+  const classifier = suppliedClassifier || createKeywordClassifier({ config: getKeywordClassifierConfig() });
+  const classifierPublicConfig = publicClassifierConfig(classifier.config);
+  app.get("/api/keyword-classifier", (_req, res) => res.json({ classifier: classifierPublicConfig }));
+  app.get("/api/products/:productId/keyword-context", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    res.json({ productId: product.id, context: publicContextOrDefault(db, product.id) });
+  });
+
+  app.put("/api/products/:productId/keyword-context", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    try {
+      const payload = buildContextPayload(req.body);
+      const fields = ["standard_name", "product_form", "materials_json", "colors_json", "structures_json", "compatible_objects_json", "compatible_specs_json", "target_audiences_json", "use_scenarios_json", "core_functions_json", "unsupported_functions_json", "irrelevant_objects_json", "conditional_objects_json", "notes"];
+      db.prepare(`INSERT INTO product_keyword_contexts (product_id, ${fields.join(", ")}, context_version, updated_at)
+        VALUES (?, ${fields.map(() => "?").join(", ")}, 1, CURRENT_TIMESTAMP)
+        ON CONFLICT(product_id) DO UPDATE SET ${fields.map((field) => `${field} = excluded.${field}`).join(", ")}, context_version = product_keyword_contexts.context_version + 1, updated_at = CURRENT_TIMESTAMP`).run(product.id, ...fields.map((field) => payload[field]));
+      res.json({ productId: product.id, context: publicContextOrDefault(db, product.id) });
+    } catch (error) { res.status(400).json({ error: error.message || "关键词上下文保存失败。" }); }
+  });
+
+  app.post("/api/products/:productId/keywords/import", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows.slice(0, 500) : [];
+    const mode = req.body?.mode === "update" ? "update" : "add";
+    if (!rows.length) return res.status(400).json({ error: "请提供至少一行关键词数据。" });
+    const fields = ["keyword", "marketplace", "keyword_type", "intent", "search_volume", "trend", "competition", "suggested_cpc", "relevance", "organic_rank", "ad_status", "listing_placement", "owner"];
+    const numericFields = new Set(["search_volume", "suggested_cpc", "relevance", "organic_rank"]);
+    const existingRows = db.prepare("SELECT * FROM keywords WHERE product_id = ?").all(product.id);
+    const existing = new Map(existingRows.map((row) => [`${row.marketplace}|${normalizeKeyword(row.keyword)}`, row]));
+    const seen = new Set();
+    const inserted = db.prepare(`INSERT INTO keywords (product_id, ${fields.join(", ")}, normalized_keyword, token_count, updated_at) VALUES (?, ${fields.map(() => "?").join(", ")}, ?, ?, CURRENT_TIMESTAMP)`);
+    const update = db.prepare(`UPDATE keywords SET ${fields.map((field) => `${field} = ?`).join(", ")}, normalized_keyword = ?, token_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`);
+    const result = { created: 0, updated: 0, skipped: 0, failed: 0, errors: [] };
+    transaction(db, () => rows.forEach((incoming, index) => {
+      const keyword = String(incoming?.keyword ?? "").trim();
+      const marketplace = String(incoming?.marketplace ?? product.marketplace ?? "美国站").trim() || product.marketplace || "美国站";
+      if (!keyword) { result.failed += 1; result.errors.push({ row: index + 1, error: "缺少关键词。" }); return; }
+      if (keyword.length > MAX_KEYWORD_LENGTH) { result.failed += 1; result.errors.push({ row: index + 1, error: `关键词不能超过 ${MAX_KEYWORD_LENGTH} 字符。` }); return; }
+      const normalized = normalizeKeyword(keyword);
+      const key = `${marketplace}|${normalized}`;
+      if (seen.has(key)) { result.skipped += 1; result.errors.push({ row: index + 1, error: "文件内存在重复关键词。" }); return; }
+      seen.add(key);
+      const payload = Object.fromEntries(fields.map((field) => {
+        if (field === "keyword") return [field, keyword];
+        if (field === "marketplace") return [field, marketplace];
+        const value = incoming?.[field];
+        return [field, numericFields.has(field) ? parseNullableNumber(value) : (value === undefined || value === null ? "" : String(value).trim())];
+      }));
+      const current = existing.get(key);
+      if (!current) {
+        inserted.run(product.id, ...fields.map((field) => payload[field]), normalized, tokenCount(keyword));
+        existing.set(key, { ...payload, id: Number(db.prepare("SELECT last_insert_rowid() AS id").get().id) });
+        result.created += 1;
+      } else if (mode === "update") {
+        const next = { ...current, ...Object.fromEntries(fields.filter((field) => field !== "keyword" && field !== "marketplace").map((field) => [field, payload[field] === "" || payload[field] === null ? current[field] : payload[field]])), keyword: current.keyword, marketplace: current.marketplace };
+        update.run(...fields.map((field) => next[field]), normalized, tokenCount(current.keyword), current.id);
+        existing.set(key, next);
+        result.updated += 1;
+      } else result.skipped += 1;
+    }));
+    res.status(201).json(result);
+  });
+
+  app.get("/api/products/:productId/keyword-workbench", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const context = publicContextOrDefault(db, product.id);
+    const { keywords } = productKeywordsWithDerivedTiers(db, product.id);
+    const adTerms = db.prepare("SELECT * FROM ad_search_terms WHERE product_id = ?").all(product.id);
+    const classifications = currentClassificationsForKeywords(db, keywords.map((item) => item.id));
+    const rows = keywords.map((keyword) => {
+      const classification = classifications.get(keyword.id);
+      return { ...keyword, classification: toPublicClassification(classification), ad_metrics: aggregateAdMetrics(keyword, adTerms) };
+    });
+    const stats = {
+      total: rows.length,
+      unclassified: rows.filter((item) => !item.classification).length,
+      pendingReview: rows.filter((item) => item.classification?.review_status === "pending_review").length,
+      accepted: rows.filter((item) => item.classification?.review_status === "accepted").length,
+      modified: rows.filter((item) => item.classification?.review_status === "modified").length,
+      rejected: rows.filter((item) => item.classification?.review_status === "rejected").length,
+    };
+    const recentRuns = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? ORDER BY id DESC LIMIT 20").all(product.id).map(toPublicRun);
+    res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, classifier: classifierPublicConfig, adAggregation: { available: true, source: "ad_search_terms" } });
+  });
+
+  app.post("/api/products/:productId/keywords/analyze", async (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const requestedIds = Array.isArray(req.body?.keywordIds) ? [...new Set(req.body.keywordIds.map(numericId).filter(Boolean))] : [];
+    if (!requestedIds.length) return res.status(400).json({ error: "请至少选择一个关键词。" });
+    if (requestedIds.length > MAX_BATCH_SIZE) return res.status(400).json({ error: `单次最多分析 ${MAX_BATCH_SIZE} 个关键词。` });
+    const placeholders = requestedIds.map(() => "?").join(",");
+    const keywords = db.prepare(`SELECT * FROM keywords WHERE product_id = ? AND id IN (${placeholders}) ORDER BY id`).all(product.id, ...requestedIds);
+    if (keywords.length !== requestedIds.length) return res.status(400).json({ error: "所选关键词不存在，或不属于当前产品。" });
+    if (keywords.some((keyword) => String(keyword.keyword || "").length > MAX_KEYWORD_LENGTH)) return res.status(400).json({ error: `关键词长度不能超过 ${MAX_KEYWORD_LENGTH} 字符。` });
+
+    const taxonomyVersion = String(req.body?.taxonomyVersion || classifier.config.taxonomyVersion || "kw-taxonomy-v1").slice(0, 80);
+    const promptVersion = String(req.body?.promptVersion || classifier.config.promptVersion || "mock-classifier-v1").slice(0, 80);
+    const overwriteReviewed = req.body?.overwriteReviewed === true;
+    const current = currentClassificationsForKeywords(db, requestedIds);
+    const skippedReviewedIds = keywords.filter((keyword) => !overwriteReviewed && ["accepted", "modified"].includes(current.get(keyword.id)?.review_status)).map((keyword) => keyword.id);
+    const toAnalyze = keywords.filter((keyword) => !skippedReviewedIds.includes(keyword.id));
+    const context = publicContextOrDefault(db, product.id);
+    const snapshot = { product: { id: product.id, code: product.code, name: product.name, category: product.category, marketplace: product.marketplace }, context, keywordIds: requestedIds, overwriteReviewed };
+    const runResult = db.prepare("INSERT INTO keyword_classification_runs (product_id, taxonomy_version, prompt_version, model, provider, status, total_count, input_snapshot_json) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)").run(product.id, taxonomyVersion, promptVersion, classifier.config.model, classifier.config.provider, requestedIds.length, JSON.stringify(snapshot));
+    const runId = Number(runResult.lastInsertRowid);
+    let successCount = 0;
+    const failures = [];
+    try {
+      const enrichedKeywords = toAnalyze.map((keyword) => ({ ...keyword, ad_metrics: aggregateAdMetrics(keyword, db.prepare("SELECT * FROM ad_search_terms WHERE product_id = ?").all(product.id)) }));
+      const classified = await classifyInBatches({ classifier, product, context, keywords: enrichedKeywords });
+      const suggestions = classified.items;
+      failures.push(...classified.failures);
+      const allProductKeywords = persistDerivedKeywordFields(db, product.id);
+      const tiers = calculateVolumeTiers(allProductKeywords);
+      const keywordById = new Map(allProductKeywords.map((item) => [item.id, item]));
+      const saveChunk = (chunk) => transaction(db, () => {
+        const clearCurrent = db.prepare("UPDATE keyword_classifications SET is_current = 0, updated_at = CURRENT_TIMESTAMP WHERE keyword_id = ? AND is_current = 1");
+        const insert = db.prepare(`INSERT INTO keyword_classifications (
+          product_id, keyword_id, run_id, taxonomy_version, prompt_version, model, provider, request_id, input_tokens, output_tokens, total_tokens, context_version,
+          ai_primary_category, ai_subcategories_json, ai_relevance_level, ai_purchase_intent_level,
+          ai_product_fit, ai_ad_role, ai_negative_level, ai_roots_json, ai_confidence, ai_reason,
+          ai_review_required, input_snapshot_json, is_current
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
+        const updateKeyword = db.prepare("UPDATE keywords SET research_priority_score = ?, last_classified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
+        for (const suggestion of chunk) {
+          const keyword = keywordById.get(suggestion.keywordId);
+          clearCurrent.run(keyword.id);
+          const priority = calculateResearchPriorityScore({ primaryCategory: suggestion.primaryCategory, relevanceLevel: suggestion.relevanceLevel, purchaseIntentLevel: suggestion.purchaseIntentLevel, productFit: suggestion.productFit, searchVolumeTier: tiers.get(keyword.id), competition: keyword.competition || "unknown", negativeLevel: suggestion.negativeLevel });
+          insert.run(product.id, keyword.id, runId, taxonomyVersion, promptVersion, classifier.config.model, classifier.config.provider, suggestion.audit?.requestId || "", suggestion.audit?.inputTokens || 0, suggestion.audit?.outputTokens || 0, suggestion.audit?.totalTokens || 0, Number(context.context_version || 0), suggestion.primaryCategory, JSON.stringify(suggestion.subcategories), suggestion.relevanceLevel, suggestion.purchaseIntentLevel, suggestion.productFit, suggestion.adRole, suggestion.negativeLevel, JSON.stringify(suggestion.roots), suggestion.confidence, suggestion.reason, suggestion.reviewRequired ? 1 : 0, JSON.stringify({ product: snapshot.product, context, keyword: { id: keyword.id, keyword: keyword.keyword, normalized_keyword: keyword.normalized_keyword } }));
+          updateKeyword.run(priority, keyword.id);
+        }
+      });
+      for (let index = 0; index < suggestions.length; index += 20) {
+        const chunk = suggestions.slice(index, index + 20);
+        try { saveChunk(chunk); successCount += chunk.length; } catch (error) { failures.push(error.message || "保存分类建议失败。"); }
+      }
+      const failedCount = failures.reduce((sum, item) => sum + Number(item.count || 1), 0);
+      const status = failures.length ? (successCount ? "partial_failed" : "failed") : "completed";
+      const errorMessage = [...new Set(failures.map((item) => item.message))].join("；").slice(0, 1000);
+      updateRun(db, runId, { status, successCount, failedCount, errorMessage, requestCount: classified.requestCount, inputTokens: classified.inputTokens, outputTokens: classified.outputTokens, totalTokens: classified.totalTokens, requestIds: classified.requestIds });
+      res.status(status === "failed" ? 400 : 201).json({ runId, status, totalCount: requestedIds.length, successCount, failedCount, skippedReviewedIds, ...(status === "failed" ? { error: errorMessage } : {}) });
+    } catch (error) {
+      updateRun(db, runId, { status: "failed", successCount, failedCount: Math.max(1, failures.length), errorMessage: "关键词分类任务失败。" });
+      res.status(500).json({ error: "关键词分类任务失败。", runId });
+    }
+  });
+
+  app.get("/api/products/:productId/keyword-runs", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const runs = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? ORDER BY id DESC").all(product.id).map(toPublicRun);
+    res.json({ productId: product.id, runs });
+  });
+
+  app.get("/api/keyword-runs/:runId", (req, res) => {
+    const runId = numericId(req.params.runId);
+    const run = runId && db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(runId);
+    if (!run) return res.status(404).json({ error: "未找到该分析任务。" });
+    const queryProductId = req.query.productId === undefined ? null : numericId(req.query.productId);
+    if (req.query.productId !== undefined && queryProductId !== run.product_id) return res.status(404).json({ error: "未找到该产品的分析任务。" });
+    const classifications = db.prepare("SELECT * FROM keyword_classifications WHERE run_id = ? ORDER BY id").all(run.id).map(toPublicClassification);
+    res.json({ run: toPublicRun(run), classifications });
+  });
+
+  app.post("/api/keywords/:keywordId/classification/accept", (req, res) => {
+    const keywordId = numericId(req.params.keywordId);
+    const current = keywordId && classificationRecord(db, keywordId);
+    if (!current) return res.status(404).json({ error: "未找到待审核的关键词分类。" });
+    if (current.review_status === "accepted") return res.json({ classification: toPublicClassification(current), idempotent: true });
+    if (current.review_status !== "pending_review") return res.status(409).json({ error: "当前分类不是待审核状态，请重新分析后再接受。" });
+    db.prepare(`UPDATE keyword_classifications SET
+      final_primary_category = ai_primary_category, final_subcategories_json = ai_subcategories_json,
+      final_relevance_level = ai_relevance_level, final_purchase_intent_level = ai_purchase_intent_level,
+      final_product_fit = ai_product_fit, final_ad_role = ai_ad_role, final_negative_level = ai_negative_level,
+      review_status = 'accepted', manual_override = 0, reviewer = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?`).run(String(req.body?.reviewer || ""), current.id);
+    res.json({ classification: toPublicClassification(classificationRecord(db, keywordId)) });
+  });
+
+  app.patch("/api/keywords/:keywordId/classification/review", (req, res) => {
+    const keywordId = numericId(req.params.keywordId);
+    const current = keywordId && classificationRecord(db, keywordId);
+    if (!current) return res.status(404).json({ error: "未找到待审核的关键词分类。" });
+    if (current.review_status === "rejected") return res.status(409).json({ error: "已驳回的建议请重新分析后再修改。" });
+    try {
+      const final = validateFinalFields(req.body || {}, current);
+      const reviewNote = String(req.body?.review_note ?? req.body?.reviewNote ?? "").trim();
+      if (reviewNote.length > 2000) throw new Error("审核备注不能超过 2000 字符。");
+      db.prepare(`UPDATE keyword_classifications SET final_primary_category = ?, final_subcategories_json = ?, final_relevance_level = ?,
+        final_purchase_intent_level = ?, final_product_fit = ?, final_ad_role = ?, final_negative_level = ?,
+        review_status = 'modified', manual_override = 1, reviewer = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(
+        final.final_primary_category, final.final_subcategories_json, Number(final.final_relevance_level), Number(final.final_purchase_intent_level), final.final_product_fit, final.final_ad_role, final.final_negative_level,
+        String(req.body?.reviewer || ""), reviewNote, current.id,
+      );
+      res.json({ classification: toPublicClassification(classificationRecord(db, keywordId)) });
+    } catch (error) { res.status(400).json({ error: error.message || "人工审核保存失败。" }); }
+  });
+
+  app.post("/api/keywords/:keywordId/classification/reject", (req, res) => {
+    const keywordId = numericId(req.params.keywordId);
+    const current = keywordId && classificationRecord(db, keywordId);
+    if (!current) return res.status(404).json({ error: "未找到待审核的关键词分类。" });
+    const reason = String(req.body?.reason ?? req.body?.review_note ?? "").trim();
+    if (!reason) return res.status(400).json({ error: "请填写驳回原因。" });
+    if (reason.length > 2000) return res.status(400).json({ error: "驳回原因不能超过 2000 字符。" });
+    db.prepare("UPDATE keyword_classifications SET review_status = 'rejected', manual_override = 1, reviewer = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(String(req.body?.reviewer || ""), reason, current.id);
+    res.json({ classification: toPublicClassification(classificationRecord(db, keywordId)) });
+  });
+
+  app.post("/api/products/:productId/keywords/classifications/bulk-accept", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const keywordIds = Array.isArray(req.body?.keywordIds) ? [...new Set(req.body.keywordIds.map(numericId).filter(Boolean))] : [];
+    const minConfidence = Number(req.body?.minConfidence ?? 0);
+    if (!Number.isFinite(minConfidence) || minConfidence < 0 || minConfidence > 1) return res.status(400).json({ error: "最低置信度必须在 0 到 1 之间。" });
+    if (keywordIds.length) {
+      const placeholders = keywordIds.map(() => "?").join(",");
+      const count = db.prepare(`SELECT COUNT(*) AS count FROM keywords WHERE product_id = ? AND id IN (${placeholders})`).get(product.id, ...keywordIds).count;
+      if (Number(count) !== keywordIds.length) return res.status(400).json({ error: "所选关键词不存在，或不属于当前产品。" });
+    }
+    const conditions = ["c.product_id = ?", "c.is_current = 1", "c.review_status = 'pending_review'", "c.ai_confidence >= ?"];
+    const values = [product.id, minConfidence];
+    if (keywordIds.length) { conditions.push(`c.keyword_id IN (${keywordIds.map(() => "?").join(",")})`); values.push(...keywordIds); }
+    const rows = db.prepare(`SELECT c.* FROM keyword_classifications c WHERE ${conditions.join(" AND ")}`).all(...values);
+    const accept = db.prepare(`UPDATE keyword_classifications SET final_primary_category = ai_primary_category, final_subcategories_json = ai_subcategories_json,
+      final_relevance_level = ai_relevance_level, final_purchase_intent_level = ai_purchase_intent_level, final_product_fit = ai_product_fit,
+      final_ad_role = ai_ad_role, final_negative_level = ai_negative_level, review_status = 'accepted', manual_override = 0,
+      reviewer = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?`);
+    transaction(db, () => rows.forEach((row) => accept.run(String(req.body?.reviewer || ""), row.id)));
+    res.json({ productId: product.id, acceptedCount: rows.length, keywordIds: rows.map((row) => row.keyword_id) });
+  });
+}

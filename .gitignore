@@ -1,0 +1,11 @@
+.env
+.env.local
+.env.*.local
+node_modules/
+.npm-cache/
+dist/
+data/*.sqlite
+data/backups/
+data/*.sqlite-wal
+data/*.sqlite-shm
+coverage/
