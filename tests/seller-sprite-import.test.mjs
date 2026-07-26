@@ -87,6 +87,10 @@ test("SellerSprite preview and import preserve classifications, block duplicates
     assert.equal(imported.body.asinSnapshots, 3);
     assert.equal(imported.body.skippedRows, 1);
     assert.equal(imported.body.failedRows, 1);
+    const workbench = await fetch(`${handle.baseUrl}/api/products/${productId}/keyword-workbench`).then((response) => response.json());
+    const scored = workbench.keywords.find((row) => row.keyword === "card risers for display case");
+    assert.equal(scored.market.monthly_search_volume, 4151);
+    assert.equal(scored.score_explanation.version, "kw-priority-v2");
 
     const duplicate = await requestForm(handle.baseUrl, `/api/products/${productId}/keywords/import/seller-sprite`, formFor(buffer, { marketplace: "美国站", sourceAsin: "B0GL1XGNQM", periodEnd: "2026-07-26" }));
     assert.equal(duplicate.response.status, 409);

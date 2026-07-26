@@ -12,6 +12,7 @@
     "test:keywords": "node --test tests/keyword-service.test.mjs tests/keyword-front-utils.test.mjs tests/deepseek-classifier.test.mjs && node tests/keyword-api.test.mjs",
     "test:keyword-schema": "node --test tests/keyword-sellersprite-schema.test.mjs",
     "test:keyword-import": "node --test tests/seller-sprite-import.test.mjs",
+    "test:keyword-scoring": "node --test tests/keyword-scoring.test.mjs",
     "test:core": "node --test tests/core.test.mjs",
     "test:imports": "node --test tests/imports.test.mjs"
   },

@@ -3,7 +3,7 @@ import { ClassifierConfigurationError, getKeywordClassifierConfig } from "./clas
 import { AD_ROLES, NEGATIVE_LEVELS, PRIMARY_CATEGORIES, PRODUCT_FITS, SUBCATEGORIES } from "./keyword-service.mjs";
 
 const ROOT_KEYS = ["product", "object", "material", "color", "structure", "quantity", "size", "scenario", "audience", "function", "brand"];
-const REQUIRED_EXTERNAL_FIELDS = new Set(["keyword_id", "keyword", "primary_category", "subcategories", "relevance_level", "purchase_intent_level", "product_fit", "ad_role", "negative_level", "roots", "confidence", "review_required", "reason"]);
+const REQUIRED_EXTERNAL_FIELDS = new Set(["keyword_id", "keyword", "primary_category", "subcategories", "relevance_level", "purchase_intent_level", "product_fit", "ad_role", "negative_level", "roots", "confidence", "review_required", "reason", "market_note"]);
 const EXTERNAL_FIELDS = new Set([...REQUIRED_EXTERNAL_FIELDS, "translation_zh"]);
 
 export class DeepSeekClassifierError extends Error {
@@ -35,6 +35,11 @@ function safeTranslationZh(value) {
   const translation = value.trim();
   return Array.from(translation).length <= 80 ? translation : "";
 }
+function safeMarketNote(value) {
+  if (typeof value !== "string") return null;
+  const note = value.trim();
+  return Array.from(note).length <= 240 ? note : null;
+}
 
 export function validateDeepSeekItem(raw, keyword) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new DeepSeekClassifierError("模型返回了无效分类项。", { code: "deepseek_output_invalid" });
@@ -48,15 +53,23 @@ export function validateDeepSeekItem(raw, keyword) {
   const roots = normalizeRoots(raw.roots);
   if (!roots) throw new DeepSeekClassifierError("模型返回的词根结构不符合规范。", { code: "deepseek_output_invalid" });
   if (typeof raw.reason !== "string" || !raw.reason.trim() || raw.reason.length > 240) throw new DeepSeekClassifierError("模型返回分类理由不符合规范。", { code: "deepseek_output_invalid" });
-  return { keywordId: keyword.id, primaryCategory: raw.primary_category, subcategories: raw.subcategories, relevanceLevel: raw.relevance_level, purchaseIntentLevel: raw.purchase_intent_level, productFit: raw.product_fit, adRole: raw.ad_role, negativeLevel: raw.negative_level, roots, confidence: raw.confidence, reviewRequired: raw.review_required, reason: raw.reason.trim(), translationZh: safeTranslationZh(raw.translation_zh) };
+  const marketNote = safeMarketNote(raw.market_note);
+  if (marketNote === null) throw new DeepSeekClassifierError("模型返回市场说明不符合规范。", { code: "deepseek_output_invalid" });
+  return { keywordId: keyword.id, primaryCategory: raw.primary_category, subcategories: raw.subcategories, relevanceLevel: raw.relevance_level, purchaseIntentLevel: raw.purchase_intent_level, productFit: raw.product_fit, adRole: raw.ad_role, negativeLevel: raw.negative_level, roots, confidence: raw.confidence, reviewRequired: raw.review_required, reason: raw.reason.trim(), translationZh: safeTranslationZh(raw.translation_zh), marketNote };
 }
 
-function promptInput({ product, context, keywords }) { return { product: { id: product.id, name: product.name, category: product.category || "", positioning: product.positioning || "" }, keyword_context: { standard_name: context.standard_name || "", product_form: context.product_form || "", materials: context.materials || [], colors: context.colors || [], compatible_objects: context.compatible_objects || [], compatible_specs: context.compatible_specs || [], use_scenarios: context.use_scenarios || [], core_functions: context.core_functions || [], unsupported_functions: context.unsupported_functions || [], irrelevant_objects: context.irrelevant_objects || [], conditional_objects: context.conditional_objects || [] }, keywords: keywords.map((item) => ({ keyword_id: item.id, keyword: item.keyword, search_volume: item.search_volume ?? null, search_volume_tier: item.search_volume_tier || "unknown", competition: item.competition || "", suggested_cpc: item.suggested_cpc ?? null, ad_metrics: item.ad_metrics || {} })) }; }
+export function buildDeepSeekPromptInput({ product, context, keywords }) {
+  return {
+    product: { id: product.id, name: product.name, category: product.category || "", positioning: product.positioning || "" },
+    keyword_context: { standard_name: context.standard_name || "", product_form: context.product_form || "", materials: context.materials || [], colors: context.colors || [], compatible_objects: context.compatible_objects || [], compatible_specs: context.compatible_specs || [], use_scenarios: context.use_scenarios || [], core_functions: context.core_functions || [], unsupported_functions: context.unsupported_functions || [], irrelevant_objects: context.irrelevant_objects || [], conditional_objects: context.conditional_objects || [] },
+    keywords: keywords.map((item) => ({ keyword_id: item.id, keyword: item.keyword, market_metrics: item.market_metrics || null, competitor_visibility: item.competitor_visibility || null, deterministic_scores: item.deterministic_scores || null, data_freshness: item.data_freshness || null })),
+  };
+}
 
 function buildMessages(input) {
-  const example = { items: [{ keyword_id: 1, keyword: "black acrylic card display stand", translation_zh: "黑色亚克力卡牌展示架", primary_category: "attribute_exact", subcategories: ["product", "display", "color", "material"], relevance_level: 5, purchase_intent_level: 5, product_fit: "exact", ad_role: "long_tail_conversion", negative_level: "none", roots: { product: ["card display stand"], object: ["card"], material: ["acrylic"], color: ["black"], structure: [], quantity: [], size: [], scenario: [], audience: [], function: ["display"], brand: [] }, confidence: 0.95, review_required: false, reason: "关键词直接描述卡牌展示架及材质颜色，购买目标清晰。" }] };
+  const example = { items: [{ keyword_id: 1, keyword: "black acrylic card display stand", translation_zh: "黑色亚克力卡牌展示架", primary_category: "attribute_exact", subcategories: ["product", "display", "color", "material"], relevance_level: 5, purchase_intent_level: 5, product_fit: "exact", ad_role: "long_tail_conversion", negative_level: "none", roots: { product: ["card display stand"], object: ["card"], material: ["acrylic"], color: ["black"], structure: [], quantity: [], size: [], scenario: [], audience: [], function: ["display"], brand: [] }, confidence: 0.95, review_required: false, reason: "关键词直接描述卡牌展示架及材质颜色，购买目标清晰。", market_note: "市场数据仅供人工评估商业价值。" }] };
   const allowedEnums = `仅允许以下枚举值：primary_category 为 ${[...PRIMARY_CATEGORIES].join("、")}；subcategories 为 ${[...SUBCATEGORIES].join("、")}；product_fit 为 ${[...PRODUCT_FITS].join("、")}；ad_role 为 ${[...AD_ROLES].join("、")}；negative_level 为 ${[...NEGATIVE_LEVELS].join("、")}。relevance_level 必须是 0 到 5 的整数，purchase_intent_level 必须是 1 到 5 的整数，confidence 必须是 0 到 1 的数字，review_required 必须是 JSON 布尔值 true 或 false。roots 只能含 product、object、material、color、structure、quantity、size、scenario、audience、function、brand；无内容的 roots 字段可省略，服务端会补为空数组。PSA、CGC、BGS、SGC 等认证/行业缩写只能写入 roots.brand，不得创建 grade、grading、certification、condition 等新词根字段。`;
-  const instructions = `你是亚马逊关键词语义分类器。只根据产品资料和原始英文 keyword 生成分类建议；中文释义只用于人工阅读，绝不能替代、改写或参与 keyword 的分类、去重和词根判断。不得直接修改广告、竞价、否定词或 Listing。搜索量、竞争度和 CPC 只能辅助解释广告价值，不能改变语义相关性。不得假设产品具备上下文未说明的功能；不确定时降低置信度并设置 review_required 为 true。R5 完全一致，R4 高度相关，R3 场景或需求相关，R2 邻近或部分适配，R1 表面重合，R0 无关。I5 具体产品属性购买，I4 类目购买，I3 场景需求，I2 配件替代，I1 知识灵感 DIY 教程。${allowedEnums}translation_zh 必须是简洁中文释义，最长 80 个字符；保留品牌名、缩写和行业术语原文，例如 PSA、CGC、BGS、SGC、Top Loader、One Touch；多义词保留必要说明，例如 card display case 应译为 卡牌展示盒／展示柜。你必须只输出一个合法 JSON 对象。不要输出 Markdown、代码块、注释、前言、结语或 JSON 之外的任何文字。顶层格式必须严格为 {"items": [...]}。每一个输入关键词必须返回且只能返回一条结果。keyword_id 和 keyword 必须原样复制输入。不得新增关键词、不得省略分类必需字段、不得使用 null、不得创造枚举值或未定义字段。完整 JSON 示例：${JSON.stringify(example)}`;
+  const instructions = `你是亚马逊关键词语义分类器。先判断语义，再参考市场数据。只根据产品资料和原始英文 keyword 生成分类建议；中文释义只用于人工阅读，绝不能替代、改写或参与 keyword 的分类、去重和词根判断。不得直接修改广告、竞价、否定词或 Listing。市场和竞品指标只用于说明商业价值、广告角色和是否需要人工审核。高搜索量、高购买率、竞品排名靠前或 PPC 高，不能使无关词变相关，也不得提高语义相关性或产品适配度。搜索购买率不是 Listing CVR。市场数据缺失时不得猜测或补全；market_note 只能引用输入中存在的数据。不得假设产品具备上下文未说明的功能；不确定时降低置信度并设置 review_required 为 true。R5 完全一致，R4 高度相关，R3 场景或需求相关，R2 邻近或部分适配，R1 表面重合，R0 无关。I5 具体产品属性购买，I4 类目购买，I3 场景需求，I2 配件替代，I1 知识灵感 DIY 教程。${allowedEnums}translation_zh 必须是简洁中文释义，最长 80 个字符；保留品牌名、缩写和行业术语原文，例如 PSA、CGC、BGS、SGC、Top Loader、One Touch；多义词保留必要说明，例如 card display case 应译为 卡牌展示盒／展示柜。market_note 必须是最长 240 字符的中文市场说明；数据不足时返回空字符串。你必须只输出一个合法 JSON 对象。不要输出 Markdown、代码块、注释、前言、结语或 JSON 之外的任何文字。顶层格式必须严格为 {"items": [...]}。每一个输入关键词必须返回且只能返回一条结果。keyword_id 和 keyword 必须原样复制输入。不得新增关键词、不得省略分类必需字段、不得使用 null、不得创造枚举值或未定义字段。完整 JSON 示例：${JSON.stringify(example)}`;
   return [{ role: "system", content: instructions }, { role: "user", content: `请分类以下输入：${JSON.stringify(input)}` }];
 }
 
@@ -67,7 +80,7 @@ export class DeepSeekKeywordClassifier {
   getClient() { if (!this.config.apiKey) throw new ClassifierConfigurationError(); if (!this.client) this.client = this.clientFactory({ apiKey: this.config.apiKey, baseURL: this.config.baseUrl, timeout: this.config.requestTimeoutMs, maxRetries: 0 }); return this.client; }
   async classifyKeywords({ product, context, keywords, signal }) {
     if (!keywords.length) return { items: [], invalid: [], usage: {}, requestId: "", attempts: 0 };
-    const input = promptInput({ product, context, keywords }); const messages = buildMessages(input); let lastError;
+    const input = buildDeepSeekPromptInput({ product, context, keywords }); const messages = buildMessages(input); let lastError;
     for (let attempt = 0; attempt <= this.config.maxRetries; attempt += 1) {
       try {
         const payload = { model: this.config.model, messages, response_format: { type: "json_object" }, max_tokens: this.config.maxOutputTokens, stream: false, extra_body: { thinking: { type: this.config.thinkingEnabled ? "enabled" : "disabled" } } };

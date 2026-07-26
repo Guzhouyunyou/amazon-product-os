@@ -6,6 +6,7 @@ import { createKeywordClassifier } from "./classifier-provider.mjs";
 import { getKeywordClassifierConfig, publicClassifierConfig, ClassifierConfigurationError } from "./classifier-config.mjs";
 import { DuplicateSellerSpriteImportError, importSellerSpriteWorkbook, previewSellerSpriteImport } from "./seller-sprite-import-service.mjs";
 import { SELLER_SPRITE_FILE_LIMIT_BYTES } from "./seller-sprite-parser.mjs";
+import { buildAiMarketSummary, buildKeywordScoreSnapshot, recalculateKeywordScores } from "./keyword-scoring-service.mjs";
 import {
   AD_ROLES, NEGATIVE_LEVELS, PRIMARY_CATEGORIES, PRODUCT_FITS, SUBCATEGORIES,
   aggregateAdMetrics, calculateResearchPriorityScore, calculateVolumeTiers, contextIsComplete,
@@ -232,6 +233,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
         result.updated += 1;
       } else result.skipped += 1;
     }));
+    recalculateKeywordScores(db, product.id);
     res.status(201).json(result);
   });
 
@@ -251,6 +253,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     if (!req.file?.buffer) return res.status(400).json({ error: "请选择卖家精灵 Reverse ASIN Excel 文件。" });
     try {
       const result = await importSellerSpriteWorkbook({ db, product, buffer: req.file.buffer, fileName: req.file.originalname, input: req.body || {} });
+      recalculateKeywordScores(db, product.id);
       res.status(201).json(result);
     } catch (error) {
       if (error instanceof DuplicateSellerSpriteImportError) return res.status(409).json({ error: error.message, existingBatch: { id: error.batch.id, createdAt: error.batch.created_at, status: error.batch.status } });
@@ -265,9 +268,18 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     const { keywords } = productKeywordsWithDerivedTiers(db, product.id);
     const adTerms = db.prepare("SELECT * FROM ad_search_terms WHERE product_id = ?").all(product.id);
     const classifications = currentClassificationsForKeywords(db, keywords.map((item) => item.id));
+    const scoring = buildKeywordScoreSnapshot(db, product.id);
     const rows = keywords.map((keyword) => {
       const classification = classifications.get(keyword.id);
-      return { ...keyword, classification: toPublicClassification(classification), ad_metrics: aggregateAdMetrics(keyword, adTerms) };
+      const scoreRow = scoring.byKeyword.get(keyword.id);
+      return {
+        ...keyword, classification: toPublicClassification(classification), ad_metrics: aggregateAdMetrics(keyword, adTerms),
+        semantic_priority_score: scoreRow.semantic_priority_score, market_opportunity_score: scoreRow.market_opportunity_score,
+        competitor_validation_score: scoreRow.competitor_validation_score, final_research_priority_score: scoreRow.final_research_priority_score,
+        search_volume_tier: scoreRow.search_volume_tier,
+        score_explanation: scoreRow.score_explanation, data_quality: scoreRow.data_quality, market: scoreRow.market,
+        primaryCompetitor: scoreRow.primaryCompetitor, competitorCount: scoreRow.competitorCount,
+      };
     });
     const stats = {
       total: rows.length,
@@ -279,6 +291,15 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     };
     const recentRuns = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? ORDER BY id DESC LIMIT 20").all(product.id).map(toPublicRun);
     res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, classifier: classifierPublicConfig(), adAggregation: { available: true, source: "ad_search_terms" } });
+  });
+
+  app.post("/api/products/:productId/keywords/recalculate-scores", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    try {
+      const result = recalculateKeywordScores(db, product.id);
+      res.json({ productId: product.id, scoreVersion: result.scoreVersion, recalculatedCount: result.recalculatedCount });
+    } catch { res.status(500).json({ error: "关键词评分重算失败。" }); }
   });
 
   app.post("/api/products/:productId/keywords/analyze", async (req, res) => {
@@ -296,7 +317,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     const promptVersion = String(req.body?.promptVersion || classifier.config.promptVersion || "mock-classifier-v1").slice(0, 80);
     const overwriteReviewed = req.body?.overwriteReviewed === true;
     const current = currentClassificationsForKeywords(db, requestedIds);
-    const skippedReviewedIds = keywords.filter((keyword) => !overwriteReviewed && ["accepted", "modified"].includes(current.get(keyword.id)?.review_status)).map((keyword) => keyword.id);
+    const skippedReviewedIds = keywords.filter((keyword) => !overwriteReviewed && ["accepted", "modified", "rejected"].includes(current.get(keyword.id)?.review_status)).map((keyword) => keyword.id);
     const toAnalyze = keywords.filter((keyword) => !skippedReviewedIds.includes(keyword.id));
     const context = publicContextOrDefault(db, product.id);
     const snapshot = { product: { id: product.id, code: product.code, name: product.name, category: product.category, marketplace: product.marketplace }, context, keywordIds: requestedIds, overwriteReviewed };
@@ -305,7 +326,9 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     let successCount = 0;
     const failures = [];
     try {
-      const enrichedKeywords = toAnalyze.map((keyword) => ({ ...keyword, ad_metrics: aggregateAdMetrics(keyword, db.prepare("SELECT * FROM ad_search_terms WHERE product_id = ?").all(product.id)) }));
+      const scoreSnapshot = buildKeywordScoreSnapshot(db, product.id);
+      const adTerms = db.prepare("SELECT * FROM ad_search_terms WHERE product_id = ?").all(product.id);
+      const enrichedKeywords = toAnalyze.map((keyword) => ({ ...keyword, ad_metrics: aggregateAdMetrics(keyword, adTerms), ...buildAiMarketSummary(scoreSnapshot.byKeyword.get(keyword.id)) }));
       const classified = await classifyInBatches({ classifier, product, context, keywords: enrichedKeywords });
       const suggestions = classified.items;
       failures.push(...classified.failures);
@@ -318,21 +341,22 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
           product_id, keyword_id, run_id, taxonomy_version, prompt_version, model, provider, request_id, input_tokens, output_tokens, total_tokens, context_version,
           ai_primary_category, ai_subcategories_json, ai_relevance_level, ai_purchase_intent_level,
           ai_product_fit, ai_ad_role, ai_negative_level, ai_roots_json, ai_confidence, ai_reason,
-          ai_translation_zh, ai_review_required, input_snapshot_json, is_current
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
-        const updateKeyword = db.prepare("UPDATE keywords SET research_priority_score = ?, last_classified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
+          ai_translation_zh, ai_market_note, ai_review_required, input_snapshot_json, is_current
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
+        const updateKeyword = db.prepare("UPDATE keywords SET last_classified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
         for (const suggestion of chunk) {
           const keyword = keywordById.get(suggestion.keywordId);
           clearCurrent.run(keyword.id);
-          const priority = calculateResearchPriorityScore({ primaryCategory: suggestion.primaryCategory, relevanceLevel: suggestion.relevanceLevel, purchaseIntentLevel: suggestion.purchaseIntentLevel, productFit: suggestion.productFit, searchVolumeTier: tiers.get(keyword.id), competition: keyword.competition || "unknown", negativeLevel: suggestion.negativeLevel });
-          insert.run(product.id, keyword.id, runId, taxonomyVersion, promptVersion, classifier.config.model, classifier.config.provider, suggestion.audit?.requestId || "", suggestion.audit?.inputTokens || 0, suggestion.audit?.outputTokens || 0, suggestion.audit?.totalTokens || 0, Number(context.context_version || 0), suggestion.primaryCategory, JSON.stringify(suggestion.subcategories), suggestion.relevanceLevel, suggestion.purchaseIntentLevel, suggestion.productFit, suggestion.adRole, suggestion.negativeLevel, JSON.stringify(suggestion.roots), suggestion.confidence, suggestion.reason, suggestion.translationZh || "", suggestion.reviewRequired ? 1 : 0, JSON.stringify({ product: snapshot.product, context, keyword: { id: keyword.id, keyword: keyword.keyword, normalized_keyword: keyword.normalized_keyword } }));
-          updateKeyword.run(priority, keyword.id);
+          const marketSummary = buildAiMarketSummary(scoreSnapshot.byKeyword.get(keyword.id));
+          insert.run(product.id, keyword.id, runId, taxonomyVersion, promptVersion, classifier.config.model, classifier.config.provider, suggestion.audit?.requestId || "", suggestion.audit?.inputTokens || 0, suggestion.audit?.outputTokens || 0, suggestion.audit?.totalTokens || 0, Number(context.context_version || 0), suggestion.primaryCategory, JSON.stringify(suggestion.subcategories), suggestion.relevanceLevel, suggestion.purchaseIntentLevel, suggestion.productFit, suggestion.adRole, suggestion.negativeLevel, JSON.stringify(suggestion.roots), suggestion.confidence, suggestion.reason, suggestion.translationZh || "", suggestion.marketNote || "", suggestion.reviewRequired ? 1 : 0, JSON.stringify({ product: snapshot.product, context, keyword: { id: keyword.id, keyword: keyword.keyword, normalized_keyword: keyword.normalized_keyword }, market: marketSummary }));
+          updateKeyword.run(keyword.id);
         }
       });
       for (let index = 0; index < suggestions.length; index += 20) {
         const chunk = suggestions.slice(index, index + 20);
         try { saveChunk(chunk); successCount += chunk.length; } catch (error) { failures.push(error.message || "保存分类建议失败。"); }
       }
+      recalculateKeywordScores(db, product.id);
       const failedCount = failures.reduce((sum, item) => sum + Number(item.count || 1), 0);
       const status = failures.length ? (successCount ? "partial_failed" : "failed") : "completed";
       const errorMessage = [...new Set(failures.map((item) => item.message))].join("；").slice(0, 1000);
@@ -373,6 +397,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
       final_product_fit = ai_product_fit, final_ad_role = ai_ad_role, final_negative_level = ai_negative_level,
       review_status = 'accepted', manual_override = 0, reviewer = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?`).run(String(req.body?.reviewer || ""), current.id);
+    recalculateKeywordScores(db, current.product_id);
     res.json({ classification: toPublicClassification(classificationRecord(db, keywordId)) });
   });
 
@@ -391,6 +416,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
         final.final_primary_category, final.final_subcategories_json, Number(final.final_relevance_level), Number(final.final_purchase_intent_level), final.final_product_fit, final.final_ad_role, final.final_negative_level,
         String(req.body?.reviewer || ""), reviewNote, current.id,
       );
+      recalculateKeywordScores(db, current.product_id);
       res.json({ classification: toPublicClassification(classificationRecord(db, keywordId)) });
     } catch (error) { res.status(400).json({ error: error.message || "人工审核保存失败。" }); }
   });
@@ -403,6 +429,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     if (!reason) return res.status(400).json({ error: "请填写驳回原因。" });
     if (reason.length > 2000) return res.status(400).json({ error: "驳回原因不能超过 2000 字符。" });
     db.prepare("UPDATE keyword_classifications SET review_status = 'rejected', manual_override = 1, reviewer = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(String(req.body?.reviewer || ""), reason, current.id);
+    recalculateKeywordScores(db, current.product_id);
     res.json({ classification: toPublicClassification(classificationRecord(db, keywordId)) });
   });
 
@@ -426,6 +453,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
       final_ad_role = ai_ad_role, final_negative_level = ai_negative_level, review_status = 'accepted', manual_override = 0,
       reviewer = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?`);
     transaction(db, () => rows.forEach((row) => accept.run(String(req.body?.reviewer || ""), row.id)));
+    recalculateKeywordScores(db, product.id);
     res.json({ productId: product.id, acceptedCount: rows.length, keywordIds: rows.map((row) => row.keyword_id) });
   });
 }
