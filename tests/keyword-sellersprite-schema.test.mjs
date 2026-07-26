@@ -40,11 +40,11 @@ test("SellerSprite keyword data model migrates idempotently without changing leg
   ["monthly_search_volume", "asin_organic_rank", "top10_asins_json"].forEach((column) => assert.equal(keywordColumns.includes(column), false));
   assert.ok(columnNames(db, "keyword_classifications").includes("ai_market_note"));
 
-  ["keyword_import_batches", "keyword_market_snapshots", "keyword_asin_snapshots"].forEach((table) => assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)));
+  ["keyword_import_batches", "keyword_import_rows", "keyword_market_snapshots", "keyword_asin_snapshots"].forEach((table) => assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)));
   assert.deepEqual(foreignKeyTables(db, "keyword_import_batches"), ["products"]);
   assert.deepEqual(foreignKeyTables(db, "keyword_market_snapshots"), ["keyword_import_batches", "keywords", "products"].sort());
   assert.deepEqual(foreignKeyTables(db, "keyword_asin_snapshots"), ["keyword_import_batches", "keywords", "products"].sort());
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('keyword_import_batches', 'keyword_market_snapshots', 'keyword_asin_snapshots')").get().count, 3);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('keyword_import_batches', 'keyword_import_rows', 'keyword_market_snapshots', 'keyword_asin_snapshots')").get().count, 4);
   db.close();
 });
 
@@ -55,9 +55,10 @@ test("SellerSprite batch and snapshots enforce the specified unique keys while p
   db.prepare("INSERT INTO keywords (id, product_id, keyword, marketplace) VALUES (?, ?, ?, ?)").run(1, 1, "card display stand", "美国站");
   runKeywordMigrations(db);
 
-  const insertBatch = db.prepare("INSERT INTO keyword_import_batches (product_id, source, report_type, marketplace, file_sha256) VALUES (?, ?, ?, ?, ?)");
-  const batchId = Number(insertBatch.run(1, "seller_sprite", "reverse_asin", "美国站", "hash-1").lastInsertRowid);
-  assert.throws(() => insertBatch.run(1, "seller_sprite", "reverse_asin", "美国站", "hash-1"));
+  const insertBatch = db.prepare("INSERT INTO keyword_import_batches (product_id, source, report_type, marketplace, file_sha256, file_key) VALUES (?, ?, ?, ?, ?, ?)");
+  const batchId = Number(insertBatch.run(1, "seller_sprite", "reverse_asin", "美国站", "hash-1", "hash-1").lastInsertRowid);
+  assert.throws(() => insertBatch.run(1, "seller_sprite", "reverse_asin", "美国站", "hash-1", "hash-1"));
+  assert.doesNotThrow(() => insertBatch.run(1, "seller_sprite", "reverse_asin", "美国站", "hash-1", "hash-1:force:1"));
 
   const insertMarket = db.prepare("INSERT INTO keyword_market_snapshots (keyword_id, product_id, batch_id, marketplace, source, period_end, monthly_search_volume) VALUES (?, ?, ?, ?, ?, ?, ?)");
   insertMarket.run(1, 1, batchId, "美国站", "seller_sprite", "2026-07-26", 4151);

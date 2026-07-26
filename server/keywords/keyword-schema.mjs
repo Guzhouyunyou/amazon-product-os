@@ -91,6 +91,7 @@ export function runKeywordMigrations(db) {
       original_filename TEXT NOT NULL DEFAULT '',
       selected_sheet TEXT NOT NULL DEFAULT '',
       file_sha256 TEXT NOT NULL,
+      file_key TEXT NOT NULL DEFAULT '',
       import_mode TEXT NOT NULL DEFAULT 'update',
       status TEXT NOT NULL DEFAULT 'pending',
       total_rows INTEGER NOT NULL DEFAULT 0,
@@ -110,7 +111,28 @@ export function runKeywordMigrations(db) {
     CREATE INDEX IF NOT EXISTS idx_keyword_import_batches_product
       ON keyword_import_batches(product_id, created_at DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_import_batches_file
-      ON keyword_import_batches(product_id, file_sha256);
+      ON keyword_import_batches(product_id, file_key);
+
+    CREATE TABLE IF NOT EXISTS keyword_import_rows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      row_number INTEGER NOT NULL,
+      keyword_id INTEGER,
+      raw_keyword TEXT NOT NULL DEFAULT '',
+      normalized_keyword TEXT NOT NULL DEFAULT '',
+      source_translation_zh TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      warning_json TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT NOT NULL DEFAULT '',
+      raw_row_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(batch_id) REFERENCES keyword_import_batches(id),
+      FOREIGN KEY(product_id) REFERENCES products(id),
+      FOREIGN KEY(keyword_id) REFERENCES keywords(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keyword_import_rows_batch
+      ON keyword_import_rows(batch_id, row_number);
 
     CREATE TABLE IF NOT EXISTS keyword_market_snapshots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,6 +229,9 @@ export function runKeywordMigrations(db) {
     ["ai_translation_zh", "TEXT NOT NULL DEFAULT ''"],
     ["ai_market_note", "TEXT NOT NULL DEFAULT ''"],
   ].forEach(([column, definition]) => ensureColumn(db, "keyword_classifications", column, definition));
+  ensureColumn(db, "keyword_import_batches", "file_key", "TEXT NOT NULL DEFAULT ''");
+  db.prepare("UPDATE keyword_import_batches SET file_key = file_sha256 WHERE file_key = ''").run();
+  db.exec("DROP INDEX IF EXISTS idx_keyword_import_batches_file; CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_import_batches_file ON keyword_import_batches(product_id, file_key);");
 
   const rows = db.prepare("SELECT id, keyword, created_at, normalized_keyword, token_count, updated_at FROM keywords").all();
   const update = db.prepare("UPDATE keywords SET normalized_keyword = ?, token_count = ?, updated_at = ? WHERE id = ?");

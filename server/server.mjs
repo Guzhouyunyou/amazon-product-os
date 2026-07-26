@@ -493,7 +493,7 @@ app.delete("/api/products/:id", (req, res) => {
     if (taskIds.length) db.prepare(`DELETE FROM comments WHERE record_type = 'task' AND record_id IN (${taskIds.map(() => "?").join(",")})`).run(...taskIds);
     const batchIds = db.prepare("SELECT id FROM data_import_batches WHERE product_id = ?").all(product.id).map((item) => item.id);
     if (batchIds.length) db.prepare(`DELETE FROM data_import_changes WHERE batch_id IN (${batchIds.map(() => "?").join(",")})`).run(...batchIds);
-    ["keyword_classifications", "keyword_classification_runs", "product_keyword_contexts", "tasks", "decisions", "selection_projects", "supplier_quotes", "listings", "keywords", "ad_campaigns", "sales_daily", "inventory_snapshots", "product_edit_history", "quality_inspections", "listing_assets", "keyword_packs", "ad_search_terms", "restock_plans", "product_variants", "product_stage_gates", "sku_profit_snapshots", "product_operations_snapshots", "data_import_batches"].forEach((table) => db.prepare(`DELETE FROM ${table} WHERE product_id = ?`).run(product.id));
+    ["keyword_classifications", "keyword_classification_runs", "product_keyword_contexts", "keyword_import_rows", "keyword_market_snapshots", "keyword_asin_snapshots", "tasks", "decisions", "selection_projects", "supplier_quotes", "listings", "keywords", "ad_campaigns", "sales_daily", "inventory_snapshots", "product_edit_history", "quality_inspections", "listing_assets", "keyword_packs", "ad_search_terms", "restock_plans", "product_variants", "product_stage_gates", "sku_profit_snapshots", "product_operations_snapshots", "data_import_batches", "keyword_import_batches"].forEach((table) => db.prepare(`DELETE FROM ${table} WHERE product_id = ?`).run(product.id));
     db.prepare("DELETE FROM products WHERE id = ?").run(product.id);
     db.exec("COMMIT");
   } catch (error) {
@@ -651,7 +651,12 @@ app.delete("/api/records/:resource/:id", (req, res) => {
   if (req.params.resource === "listings") db.prepare("UPDATE listing_assets SET listing_id = NULL WHERE listing_id = ?").run(req.params.id);
   if (req.params.resource === "adCampaigns") db.prepare("UPDATE ad_search_terms SET campaign_id = NULL WHERE campaign_id = ?").run(req.params.id);
   if (req.params.resource === "productVariants") db.prepare("DELETE FROM sku_profit_snapshots WHERE variant_id = ?").run(req.params.id);
-  if (req.params.resource === "keywords") db.prepare("DELETE FROM keyword_classifications WHERE keyword_id = ?").run(req.params.id);
+  if (req.params.resource === "keywords") {
+    db.prepare("DELETE FROM keyword_classifications WHERE keyword_id = ?").run(req.params.id);
+    db.prepare("DELETE FROM keyword_market_snapshots WHERE keyword_id = ?").run(req.params.id);
+    db.prepare("DELETE FROM keyword_asin_snapshots WHERE keyword_id = ?").run(req.params.id);
+    db.prepare("UPDATE keyword_import_rows SET keyword_id = NULL WHERE keyword_id = ?").run(req.params.id);
+  }
   db.prepare(`DELETE FROM ${config.table} WHERE id = ?`).run(req.params.id);
   if (current.product_id && ["selectionProjects", "supplierQuotes", "listings", "keywords", "adCampaigns", "inventory", "inspections", "productVariants", "stageGates"].includes(req.params.resource)) {
     syncStageGates(current.product_id);

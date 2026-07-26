@@ -11,13 +11,16 @@
     "test:sites": "node --test tests/sites-worker.test.mjs",
     "test:keywords": "node --test tests/keyword-service.test.mjs tests/keyword-front-utils.test.mjs tests/deepseek-classifier.test.mjs && node tests/keyword-api.test.mjs",
     "test:keyword-schema": "node --test tests/keyword-sellersprite-schema.test.mjs",
+    "test:keyword-import": "node --test tests/seller-sprite-import.test.mjs",
     "test:core": "node --test tests/core.test.mjs",
     "test:imports": "node --test tests/imports.test.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "5.0.4",
+    "exceljs": "^4.4.0",
     "express": "^5.2.1",
     "lucide-react": "^1.25.0",
+    "multer": "^2.2.0",
     "openai": "^6.49.0",
     "papaparse": "^5.5.4",
     "react": "19.2.0",

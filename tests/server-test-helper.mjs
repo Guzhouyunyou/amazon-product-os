@@ -46,5 +46,5 @@ export async function stopTestServer(handle) {
     handle.processHandle.kill();
     await once(handle.processHandle, "exit");
   }
-  await rm(handle.tempDir, { recursive: true, force: true });
+  await rm(handle.tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }

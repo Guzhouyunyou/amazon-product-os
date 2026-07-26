@@ -1,8 +1,11 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import multer from "multer";
 import { createKeywordClassifier } from "./classifier-provider.mjs";
 import { getKeywordClassifierConfig, publicClassifierConfig, ClassifierConfigurationError } from "./classifier-config.mjs";
+import { DuplicateSellerSpriteImportError, importSellerSpriteWorkbook, previewSellerSpriteImport } from "./seller-sprite-import-service.mjs";
+import { SELLER_SPRITE_FILE_LIMIT_BYTES } from "./seller-sprite-parser.mjs";
 import {
   AD_ROLES, NEGATIVE_LEVELS, PRIMARY_CATEGORIES, PRODUCT_FITS, SUBCATEGORIES,
   aggregateAdMetrics, calculateResearchPriorityScore, calculateVolumeTiers, contextIsComplete,
@@ -19,6 +22,19 @@ const MAX_BATCH_SIZE = 40;
 const MAX_KEYWORD_LENGTH = 200;
 const DEEPSEEK_MODELS = new Set(["deepseek-v4-flash", "deepseek-v4-pro"]);
 const envFilePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env");
+const sellerSpriteUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: SELLER_SPRITE_FILE_LIMIT_BYTES, files: 1 },
+  fileFilter: (_req, file, callback) => callback(null, /\.(xlsx|xlsm)$/i.test(file.originalname || "")),
+});
+
+function uploadSellerSpriteFile(req, res, next) {
+  sellerSpriteUpload.single("file")(req, res, (error) => {
+    if (!error) return next();
+    const message = error.code === "LIMIT_FILE_SIZE" ? "Excel 文件不能超过 10 MB。" : "上传 Excel 文件失败，请确认文件格式。";
+    return res.status(400).json({ error: message });
+  });
+}
 
 function persistDeepSeekModel(model) {
   const current = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : "";
@@ -217,6 +233,29 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
       } else result.skipped += 1;
     }));
     res.status(201).json(result);
+  });
+
+  app.post("/api/products/:productId/keywords/import/seller-sprite/preview", uploadSellerSpriteFile, async (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    if (!req.file?.buffer) return res.status(400).json({ error: "请选择卖家精灵 Reverse ASIN Excel 文件。" });
+    try {
+      const preview = await previewSellerSpriteImport({ db, product, buffer: req.file.buffer, fileName: req.file.originalname });
+      res.json(preview);
+    } catch (error) { res.status(400).json({ error: error.message || "卖家精灵文件预览失败。" }); }
+  });
+
+  app.post("/api/products/:productId/keywords/import/seller-sprite", uploadSellerSpriteFile, async (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    if (!req.file?.buffer) return res.status(400).json({ error: "请选择卖家精灵 Reverse ASIN Excel 文件。" });
+    try {
+      const result = await importSellerSpriteWorkbook({ db, product, buffer: req.file.buffer, fileName: req.file.originalname, input: req.body || {} });
+      res.status(201).json(result);
+    } catch (error) {
+      if (error instanceof DuplicateSellerSpriteImportError) return res.status(409).json({ error: error.message, existingBatch: { id: error.batch.id, createdAt: error.batch.created_at, status: error.batch.status } });
+      return res.status(400).json({ error: error.message || "卖家精灵文件导入失败。" });
+    }
   });
 
   app.get("/api/products/:productId/keyword-workbench", (req, res) => {

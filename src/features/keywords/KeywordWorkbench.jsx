@@ -24,8 +24,10 @@ import { confidence, downloadCsv, number, text } from "./keywordUtils";
 import KeywordAnalyzeDialog from "./KeywordAnalyzeDialog";
 import KeywordContextPanel from "./KeywordContextPanel";
 import KeywordImportModal from "./KeywordImportModal";
+import KeywordImportSourceModal from "./KeywordImportSourceModal";
 import KeywordReviewDrawer from "./KeywordReviewDrawer";
 import KeywordRunHistory from "./KeywordRunHistory";
+import SellerSpriteImportModal from "./SellerSpriteImportModal";
 
 const initialFilters = {
   query: "",
@@ -111,6 +113,7 @@ export default function KeywordWorkbench({
   const [selected, setSelected] = useState(new Set());
   const [contextOpen, setContextOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importSource, setImportSource] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [analyzeRows, setAnalyzeRows] = useState(null);
   const [reviewRow, setReviewRow] = useState(null);
@@ -432,9 +435,9 @@ export default function KeywordWorkbench({
             <Settings2 size={16} />
             分析上下文
           </button>
-          <button className="secondary" onClick={() => setImportOpen(true)}>
+          <button className="secondary" onClick={() => { setImportSource(""); setImportOpen(true); }}>
             <FileUp size={16} />
-            导入 CSV
+            导入关键词数据
           </button>
           <button className="primary" onClick={() => onCreate?.("keyword")}>
             <Plus size={16} />
@@ -839,11 +842,22 @@ export default function KeywordWorkbench({
           onSaved={() => afterMutation()}
         />
       )}{" "}
-      {importOpen && (
+      {importOpen && !importSource && (
+        <KeywordImportSourceModal onClose={() => setImportOpen(false)} onChoose={setImportSource} />
+      )}{" "}
+      {importOpen && importSource === "csv" && (
         <KeywordImportModal
           productId={product.id}
           notify={notify}
-          onClose={() => setImportOpen(false)}
+          onClose={() => { setImportOpen(false); setImportSource(""); }}
+          onImported={async () => { await afterMutation(); setImportOpen(false); setImportSource(""); }}
+        />
+      )}{" "}
+      {importOpen && importSource === "seller_sprite" && (
+        <SellerSpriteImportModal
+          productId={product.id}
+          notify={notify}
+          onClose={() => { setImportOpen(false); setImportSource(""); }}
           onImported={afterMutation}
         />
       )}{" "}
