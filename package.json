@@ -9,7 +9,9 @@
     "build": "vite build && node scripts/prepare-sites-build.mjs",
     "preview": "vite preview",
     "test:sites": "node --test tests/sites-worker.test.mjs",
-    "test:keywords": "node --test tests/keyword-service.test.mjs tests/keyword-front-utils.test.mjs tests/deepseek-classifier.test.mjs && node tests/keyword-api.test.mjs"
+    "test:keywords": "node --test tests/keyword-service.test.mjs tests/keyword-front-utils.test.mjs tests/deepseek-classifier.test.mjs && node tests/keyword-api.test.mjs",
+    "test:core": "node --test tests/core.test.mjs",
+    "test:imports": "node --test tests/imports.test.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "5.0.4",

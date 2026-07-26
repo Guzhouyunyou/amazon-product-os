@@ -8,4 +8,6 @@ data/*.sqlite
 data/backups/
 data/*.sqlite-wal
 data/*.sqlite-shm
+data/*.log
+artifacts/qa/
 coverage/

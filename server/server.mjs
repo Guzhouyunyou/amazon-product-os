@@ -5,6 +5,9 @@ import { existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { runKeywordMigrations } from "./keywords/keyword-schema.mjs";
 import { installKeywordRoutes } from "./keywords/keyword-routes.mjs";
+import { installDecisionRoutes } from "./decision/decision-routes.mjs";
+import { installOperationsRoutes } from "./operations/operations-routes.mjs";
+import { runOperationsMigrations } from "./operations/operations-service.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const envPath = path.resolve(__dirname, "../.env");
@@ -186,6 +189,7 @@ db.exec(`
   ["product_stage_gates", "task_detail", "TEXT DEFAULT ''"], ["product_stage_gates", "due_days", "INTEGER DEFAULT 3"], ["product_stage_gates", "manual_status", "INTEGER NOT NULL DEFAULT 0"], ["suppliers", "supply_type", "TEXT NOT NULL DEFAULT '产品'"],
 ].forEach(([table, column, definition]) => ensureColumn(table, column, definition));
 runKeywordMigrations(db);
+runOperationsMigrations(db);
 
 function count(table) { return db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count; }
 function runInTransaction(callback) {
@@ -400,10 +404,10 @@ function createRiskTasks(productId) {
 db.prepare("SELECT id, stage FROM products").all().forEach((product) => syncStageGates(product.id, product.stage));
 
 const resourceConfigs = {
-  selectionProjects: { table: "selection_projects", fields: ["code", "project_type", "product_id", "marketplace", "target_category", "source", "target_price", "target_sales", "target_margin", "stage", "owner", "conclusion", "conclusion_reason"] },
+  selectionProjects: { table: "selection_projects", fields: ["code", "project_type", "product_id", "marketplace", "target_category", "source", "target_price", "target_sales", "target_margin", "stage", "owner", "conclusion", "conclusion_reason", "market_evidence", "competitor_asins", "customer_pain_points", "product_opportunity", "differentiation_plan", "patent_compliance_risk", "target_cost", "cost_ceiling", "validation_plan", "lingxing_reference"] },
   suppliers: { table: "suppliers", fields: ["code", "name", "specialty", "supply_type", "level", "contact", "location", "payment_terms", "moq", "lead_days", "quality_score", "delivery_score", "cooperation_score", "risk_note"] },
   supplierQuotes: { table: "supplier_quotes", fields: ["supplier_id", "product_id", "version", "currency", "unit_price", "moq", "sample_fee", "tooling_fee", "packaging_fee", "lead_days", "valid_until", "sample_status", "selected"] },
-  listings: { table: "listings", fields: ["product_id", "marketplace", "store", "parent_asin", "child_asin", "amazon_sku", "status", "price", "promo_price", "copy_version", "image_version", "owner", "launch_date", "title", "bullets", "search_terms"] },
+  listings: { table: "listings", fields: ["product_id", "marketplace", "store", "parent_asin", "child_asin", "amazon_sku", "status", "price", "promo_price", "copy_version", "image_version", "owner", "launch_date", "title", "bullets", "search_terms", "source_system", "external_listing_id", "external_url", "synced_at", "adoption_status", "review_note"] },
   keywords: { table: "keywords", fields: ["product_id", "keyword", "marketplace", "keyword_type", "intent", "search_volume", "trend", "competition", "suggested_cpc", "relevance", "organic_rank", "ad_status", "listing_placement", "owner"] },
   adCampaigns: { table: "ad_campaigns", fields: ["product_id", "platform", "marketplace", "campaign_id", "name", "ad_type", "objective", "daily_budget", "bid_strategy", "status", "owner", "spend", "sales", "acos", "tacos"] },
   inventory: { table: "inventory_snapshots", fields: ["product_id", "snapshot_date", "available", "reserved", "inbound", "daily_sales", "safety_days", "expected_restock_date", "expected_stockout_date", "status"] },
@@ -413,7 +417,7 @@ const resourceConfigs = {
   adSearchTerms: { table: "ad_search_terms", fields: ["product_id", "campaign_id", "term", "match_type", "source", "clicks", "spend", "sales", "acos", "action", "status"] },
   restockPlans: { table: "restock_plans", fields: ["product_id", "planned_date", "quantity", "status", "owner", "note"] },
   productVariants: { table: "product_variants", fields: ["product_id", "store", "marketplace", "spu", "parent_asin", "child_asin", "sku", "variant_name", "variant_attributes", "status", "unit_cost", "packaging_cost", "freight_cost", "fba_fee", "referral_rate"] },
-  stageGates: { table: "product_stage_gates", fields: ["product_id", "stage", "gate_key", "title", "task_detail", "pass_criteria", "owner", "due_days", "required", "status"] },
+  stageGates: { table: "product_stage_gates", fields: ["product_id", "stage", "gate_key", "title", "task_detail", "pass_criteria", "owner", "due_days", "required", "status", "evidence_note"] },
   skuProfitSnapshots: { table: "sku_profit_snapshots", fields: ["product_id", "variant_id", "period", "revenue", "units", "purchase_cost", "packaging_cost", "freight_cost", "fba_fee", "referral_fee", "ad_spend", "refund_amount", "net_profit", "profit_margin"] },
   teamMembers: { table: "team_members", fields: ["name", "role", "email", "status", "permission_scope"] },
   fieldDefinitions: { table: "field_definitions", fields: ["module", "label", "field_key", "field_type", "required", "options"] },
@@ -421,6 +425,7 @@ const resourceConfigs = {
 const productHistoryFields = [
   ["基础信息", "code", "产品编号"], ["基础信息", "name", "产品名称"], ["基础信息", "brand", "品牌"], ["基础信息", "category", "产品类目"], ["基础信息", "marketplace", "主站点"],
   ["主数据", "store", "店铺"], ["主数据", "spu", "SPU"], ["主数据", "parent_asin", "父 ASIN"], ["主数据", "child_asin", "子 ASIN"], ["主数据", "seller_sku", "Seller SKU"], ["主数据", "variant_attributes", "变体属性"], ["供应链", "supplier_id", "当前供应商"], ["主数据", "product_url", "产品链接"],
+  ["领星关联", "lingxing_product_id", "领星产品 ID"], ["领星关联", "lingxing_spu", "领星 SPU"], ["领星关联", "primary_sku", "主 SKU"],
   ["经营目标", "stage", "当前阶段"], ["经营目标", "owner", "负责人"], ["经营目标", "target_price", "目标售价"], ["经营目标", "target_margin", "目标毛利率"],
   ["规划与风险", "positioning", "产品定位"], ["规划与风险", "source", "需求来源"], ["规划与风险", "risk_status", "风险状态"], ["规划与风险", "next_action", "下一步动作"],
 ];
@@ -429,12 +434,21 @@ const app = express();
 app.use(express.json({ limit: "5mb" }));
 const queryAll = (table) => db.prepare(`SELECT * FROM ${table} ORDER BY ${table === "system_settings" ? "setting_key" : "id"} DESC`).all();
 installKeywordRoutes({ app, db });
+installOperationsRoutes({ app, db });
+installDecisionRoutes({ app, db });
 
 app.get("/api/bootstrap", (_req, res) => {
   const products = db.prepare("SELECT * FROM products ORDER BY id").all();
   const activeProduct = products[0];
   res.json({
-    products, activeProduct, tasks: queryAll("tasks"), decisions: queryAll("decisions"), selectionProjects: queryAll("selection_projects"), suppliers: queryAll("suppliers"), supplierQuotes: queryAll("supplier_quotes"), listings: queryAll("listings"), keywords: queryAll("keywords"), adCampaigns: queryAll("ad_campaigns"), salesDaily: queryAll("sales_daily"), inventory: queryAll("inventory_snapshots"), productHistory: queryAll("product_edit_history"), inspections: queryAll("quality_inspections"), listingAssets: queryAll("listing_assets"), keywordPacks: queryAll("keyword_packs"), adSearchTerms: queryAll("ad_search_terms"), restockPlans: queryAll("restock_plans"), productVariants: queryAll("product_variants"), stageGates: queryAll("product_stage_gates"), skuProfitSnapshots: queryAll("sku_profit_snapshots"), teamMembers: queryAll("team_members"), fieldDefinitions: queryAll("field_definitions"), systemSettings: queryAll("system_settings"), comments: queryAll("comments"),
+    products,
+    activeProduct,
+    tasks: queryAll("tasks"),
+    decisions: queryAll("decisions"),
+    selectionProjects: queryAll("selection_projects"),
+    teamMembers: queryAll("team_members"),
+    systemSettings: queryAll("system_settings"),
+    latestImportBatches: db.prepare("SELECT * FROM data_import_batches ORDER BY id DESC LIMIT 10").all(),
   });
 });
 
@@ -442,7 +456,7 @@ app.post("/api/products", (req, res) => {
   const { code, name, category, stage = "选品中", owner = "未分配" } = req.body;
   if (!code || !name || !category) return res.status(400).json({ error: "请填写产品编号、名称和类目。" });
   try {
-    const id = insert("products", ["code", "name", "category", "stage", "owner", "brand", "marketplace", "store", "spu", "parent_asin", "child_asin", "seller_sku", "variant_attributes", "image_url", "product_url", "target_price", "target_margin", "positioning", "source", "risk_status", "next_action"], { brand: "未设置", marketplace: "美国站", store: "", spu: "", parent_asin: "", child_asin: "", seller_sku: "", variant_attributes: "", image_url: "", product_url: "", target_price: 0, target_margin: 0, positioning: "", source: "", risk_status: "正常", next_action: "", ...req.body, stage, owner });
+    const id = insert("products", ["code", "name", "category", "stage", "owner", "brand", "marketplace", "store", "spu", "parent_asin", "child_asin", "seller_sku", "variant_attributes", "image_url", "product_url", "target_price", "target_margin", "positioning", "source", "risk_status", "next_action", "lingxing_product_id", "lingxing_spu", "primary_sku"], { brand: "未设置", marketplace: "美国站", store: "", spu: "", parent_asin: "", child_asin: "", seller_sku: "", variant_attributes: "", image_url: "", product_url: "", target_price: 0, target_margin: 0, positioning: "", source: "", risk_status: "正常", next_action: "", lingxing_product_id: "", lingxing_spu: "", primary_sku: "", ...req.body, stage, owner });
     syncStageGates(id, stage);
     res.status(201).json(db.prepare("SELECT * FROM products WHERE id = ?").get(id));
   } catch { res.status(400).json({ error: "产品编号已存在，请更换一个编号。" }); }
@@ -457,9 +471,11 @@ app.patch("/api/products/:id", (req, res) => {
   try {
     const changed = productHistoryFields.filter(([, key]) => String(current[key] ?? "") !== String(next[key] ?? ""));
     db.prepare(`UPDATE products SET code = ?, name = ?, category = ?, stage = ?, owner = ?, supplier_id = ?, brand = ?, marketplace = ?, store = ?, spu = ?, parent_asin = ?, child_asin = ?, seller_sku = ?, variant_attributes = ?, image_url = ?, product_url = ?,
-      target_price = ?, target_margin = ?, positioning = ?, source = ?, risk_status = ?, next_action = ?, updated_at = CURRENT_TIMESTAMP
+      target_price = ?, target_margin = ?, positioning = ?, source = ?, risk_status = ?, next_action = ?,
+      lingxing_product_id = ?, lingxing_spu = ?, primary_sku = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?`).run(next.code, next.name, next.category, next.stage, next.owner, next.supplier_id ? Number(next.supplier_id) : null, next.brand, next.marketplace, next.store || "", next.spu || "", next.parent_asin || "", next.child_asin || "", next.seller_sku || "", next.variant_attributes || "", next.image_url || "", next.product_url || "",
-      Number(next.target_price || 0), Number(next.target_margin || 0), next.positioning || "", next.source || "", next.risk_status || "正常", next.next_action || "", req.params.id);
+      Number(next.target_price || 0), Number(next.target_margin || 0), next.positioning || "", next.source || "", next.risk_status || "正常", next.next_action || "",
+      next.lingxing_product_id || "", next.lingxing_spu || "", next.primary_sku || "", req.params.id);
     for (const [fieldGroup, fieldKey, fieldLabel] of changed) insert("product_edit_history", ["product_id", "editor", "field_group", "field_key", "field_label", "before_value", "after_value"], { product_id: Number(req.params.id), editor: req.body.editor || current.owner || "系统", field_group: fieldGroup, field_key: fieldKey, field_label: fieldLabel, before_value: String(current[fieldKey] ?? ""), after_value: String(next[fieldKey] ?? "") });
     syncStageGates(Number(req.params.id), next.stage);
     createRiskTasks(Number(req.params.id));
@@ -475,7 +491,9 @@ app.delete("/api/products/:id", (req, res) => {
     db.exec("BEGIN");
     const taskIds = db.prepare("SELECT id FROM tasks WHERE product_id = ?").all(product.id).map((item) => item.id);
     if (taskIds.length) db.prepare(`DELETE FROM comments WHERE record_type = 'task' AND record_id IN (${taskIds.map(() => "?").join(",")})`).run(...taskIds);
-    ["keyword_classifications", "keyword_classification_runs", "product_keyword_contexts", "tasks", "decisions", "selection_projects", "supplier_quotes", "listings", "keywords", "ad_campaigns", "sales_daily", "inventory_snapshots", "product_edit_history", "quality_inspections", "listing_assets", "keyword_packs", "ad_search_terms", "restock_plans", "product_variants", "product_stage_gates", "sku_profit_snapshots"].forEach((table) => db.prepare(`DELETE FROM ${table} WHERE product_id = ?`).run(product.id));
+    const batchIds = db.prepare("SELECT id FROM data_import_batches WHERE product_id = ?").all(product.id).map((item) => item.id);
+    if (batchIds.length) db.prepare(`DELETE FROM data_import_changes WHERE batch_id IN (${batchIds.map(() => "?").join(",")})`).run(...batchIds);
+    ["keyword_classifications", "keyword_classification_runs", "product_keyword_contexts", "tasks", "decisions", "selection_projects", "supplier_quotes", "listings", "keywords", "ad_campaigns", "sales_daily", "inventory_snapshots", "product_edit_history", "quality_inspections", "listing_assets", "keyword_packs", "ad_search_terms", "restock_plans", "product_variants", "product_stage_gates", "sku_profit_snapshots", "product_operations_snapshots", "data_import_batches"].forEach((table) => db.prepare(`DELETE FROM ${table} WHERE product_id = ?`).run(product.id));
     db.prepare("DELETE FROM products WHERE id = ?").run(product.id);
     db.exec("COMMIT");
   } catch (error) {
@@ -603,11 +621,11 @@ app.patch("/api/records/:resource/:id", (req, res) => {
   db.prepare(`UPDATE ${config.table} SET ${assignments} WHERE id = ?`).run(...config.fields.map((field) => next[field] ?? null), req.params.id);
   if (req.params.resource === "stageGates" && req.body.status !== undefined) {
     const taskTitle = gateTaskTitle(current.stage, current.title);
-    if (["待完成", "不适用"].includes(req.body.status)) {
+    if (["待完成", "不适用", "已完成"].includes(req.body.status)) {
       db.prepare("UPDATE product_stage_gates SET manual_status = 1 WHERE id = ?").run(req.params.id);
       if (req.body.status === "待完成") db.prepare("UPDATE tasks SET status = '待处理', completion_note = '', updated_at = CURRENT_TIMESTAMP WHERE product_id = ? AND title = ? AND status IN ('已完成', '已取消')").run(current.product_id, taskTitle);
-      else db.prepare("UPDATE tasks SET status = '已取消', updated_at = CURRENT_TIMESTAMP WHERE product_id = ? AND title = ? AND status NOT IN ('已完成', '已取消')").run(current.product_id, taskTitle);
-    } else if (req.body.status === "已完成") db.prepare("UPDATE product_stage_gates SET manual_status = 0 WHERE id = ?").run(req.params.id);
+      else if (req.body.status === "不适用") db.prepare("UPDATE tasks SET status = '已取消', updated_at = CURRENT_TIMESTAMP WHERE product_id = ? AND title = ? AND status NOT IN ('已完成', '已取消')").run(current.product_id, taskTitle);
+    }
   }
   const record = db.prepare(`SELECT * FROM ${config.table} WHERE id = ?`).get(req.params.id);
   if (req.params.resource === "stageGates" && record.status === "已完成") db.prepare("UPDATE tasks SET status = '已完成', updated_at = CURRENT_TIMESTAMP WHERE product_id = ? AND title = ? AND status NOT IN ('已完成', '已取消')").run(record.product_id, gateTaskTitle(record.stage, record.title));
@@ -643,7 +661,7 @@ app.delete("/api/records/:resource/:id", (req, res) => {
 });
 
 app.put("/api/settings", (req, res) => {
-  const allowed = ["workspace_name", "default_marketplace", "default_currency", "default_safety_days"];
+  const allowed = ["workspace_name", "default_marketplace", "default_currency", "keyword_low_confidence_threshold", "lingxing_marketplace_mapping", "lingxing_store_mapping"];
   const settings = req.body?.settings || {};
   for (const key of allowed) if (settings[key] !== undefined) db.prepare("INSERT INTO system_settings (setting_key, setting_value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = CURRENT_TIMESTAMP").run(key, String(settings[key] ?? ""));
   res.json(queryAll("system_settings"));
@@ -658,7 +676,7 @@ app.post("/api/supplier-quotes/:id/select", (req, res) => {
 });
 
 app.post("/api/tasks", (req, res) => {
-  const { productId = primaryProduct.id, title, detail = "", priority = "中", dueDate = null, taskType = "运营", assignee = "" } = req.body;
+  const { productId = primaryProduct.id, title, detail = "", priority = "中", dueDate = req.body.due_date ?? null, taskType = req.body.task_type ?? "运营", assignee = "" } = req.body;
   if (!title) return res.status(400).json({ error: "请填写任务名称。" });
   const id = insert("tasks", ["product_id", "title", "detail", "priority", "due_date", "task_type", "assignee"], { product_id: productId, title, detail, priority, due_date: dueDate, task_type: taskType, assignee });
   res.status(201).json(db.prepare("SELECT * FROM tasks WHERE id = ?").get(id));
@@ -687,10 +705,16 @@ app.post("/api/tasks/:id/comments", (req, res) => {
   res.status(201).json(db.prepare("SELECT * FROM comments WHERE id = ?").get(id));
 });
 
+app.get("/api/tasks/:id/comments", (req, res) => {
+  const task = db.prepare("SELECT id FROM tasks WHERE id = ?").get(req.params.id);
+  if (!task) return res.status(404).json({ error: "未找到该任务。" });
+  res.json({ comments: db.prepare("SELECT * FROM comments WHERE record_type = 'task' AND record_id = ? ORDER BY id").all(task.id) });
+});
+
 app.post("/api/decisions", (req, res) => {
   const { productId = primaryProduct.id, title, owner = "张磊", impact = "待观察" } = req.body;
   if (!title) return res.status(400).json({ error: "请填写决策内容。" });
-  const id = insert("decisions", ["product_id", "title", "owner", "impact", "decision_type", "background", "evidence", "conclusion", "effective_date", "review_date", "review_result"], { product_id: productId, title, owner, impact, decision_type: req.body.decisionType ?? "经营", background: req.body.background ?? "", evidence: req.body.evidence ?? "", conclusion: req.body.conclusion ?? title, effective_date: req.body.effectiveDate ?? "", review_date: req.body.reviewDate ?? "", review_result: req.body.reviewResult ?? "" });
+  const id = insert("decisions", ["product_id", "title", "owner", "impact", "decision_type", "background", "evidence", "conclusion", "effective_date", "review_date", "review_result"], { product_id: productId, title, owner, impact, decision_type: req.body.decisionType ?? req.body.decision_type ?? "经营", background: req.body.background ?? "", evidence: req.body.evidence ?? "", conclusion: req.body.conclusion ?? title, effective_date: req.body.effectiveDate ?? req.body.effective_date ?? "", review_date: req.body.reviewDate ?? req.body.review_date ?? "", review_result: req.body.reviewResult ?? req.body.review_result ?? "" });
   res.status(201).json(db.prepare("SELECT * FROM decisions WHERE id = ?").get(id));
 });
 
