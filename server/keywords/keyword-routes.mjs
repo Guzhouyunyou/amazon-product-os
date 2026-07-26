@@ -261,6 +261,32 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     }
   });
 
+  app.get("/api/products/:productId/keyword-import-batches", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const batches = db.prepare(`SELECT id, source, report_type, marketplace, source_asin, period_type, period_start, period_end,
+      captured_at, original_filename, selected_sheet, file_sha256, import_mode, status, total_rows, valid_rows,
+      created_keywords, updated_keywords, market_snapshots, asin_snapshots, skipped_rows, failed_rows, warning_count,
+      error_message, created_at, completed_at
+      FROM keyword_import_batches WHERE product_id = ? ORDER BY id DESC LIMIT 100`).all(product.id);
+    res.json({ productId: product.id, batches });
+  });
+
+  app.get("/api/products/:productId/keyword-import-batches/:batchId", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const batch = db.prepare(`SELECT id, source, report_type, marketplace, source_asin, period_type, period_start, period_end,
+      captured_at, original_filename, selected_sheet, file_sha256, import_mode, status, total_rows, valid_rows,
+      created_keywords, updated_keywords, market_snapshots, asin_snapshots, skipped_rows, failed_rows, warning_count,
+      error_message, created_at, completed_at
+      FROM keyword_import_batches WHERE id = ? AND product_id = ?`).get(numericId(req.params.batchId), product.id);
+    if (!batch) return res.status(404).json({ error: "未找到该卖家精灵导入批次。" });
+    const rows = db.prepare(`SELECT row_number, raw_keyword, normalized_keyword, source_translation_zh, status,
+      warning_json, error_message FROM keyword_import_rows WHERE batch_id = ? ORDER BY row_number`).all(batch.id)
+      .map((item) => ({ ...item, warnings: JSON.parse(item.warning_json || "[]") }));
+    res.json({ batch, rows });
+  });
+
   app.get("/api/products/:productId/keyword-workbench", (req, res) => {
     const product = productOr404(db, req.params.productId, res);
     if (!product) return;
@@ -279,6 +305,7 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
         search_volume_tier: scoreRow.search_volume_tier,
         score_explanation: scoreRow.score_explanation, data_quality: scoreRow.data_quality, market: scoreRow.market,
         primaryCompetitor: scoreRow.primaryCompetitor, competitorCount: scoreRow.competitorCount,
+        competitors: scoreRow.competitors,
       };
     });
     const stats = {
@@ -297,7 +324,15 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     const product = productOr404(db, req.params.productId, res);
     if (!product) return;
     try {
-      const result = recalculateKeywordScores(db, product.id);
+      const keywordIds = Array.isArray(req.body?.keywordIds)
+        ? [...new Set(req.body.keywordIds.map(numericId).filter(Boolean))]
+        : [];
+      if (keywordIds.length) {
+        const placeholders = keywordIds.map(() => "?").join(",");
+        const existing = db.prepare(`SELECT id FROM keywords WHERE product_id = ? AND id IN (${placeholders})`).all(product.id, ...keywordIds);
+        if (existing.length !== keywordIds.length) return res.status(400).json({ error: "所选关键词不存在，或不属于当前产品。" });
+      }
+      const result = recalculateKeywordScores(db, product.id, { keywordIds });
       res.json({ productId: product.id, scoreVersion: result.scoreVersion, recalculatedCount: result.recalculatedCount });
     } catch { res.status(500).json({ error: "关键词评分重算失败。" }); }
   });

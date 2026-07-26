@@ -95,6 +95,12 @@ test("SellerSprite preview and import preserve classifications, block duplicates
     const duplicate = await requestForm(handle.baseUrl, `/api/products/${productId}/keywords/import/seller-sprite`, formFor(buffer, { marketplace: "美国站", sourceAsin: "B0GL1XGNQM", periodEnd: "2026-07-26" }));
     assert.equal(duplicate.response.status, 409);
     assert.ok(duplicate.body.existingBatch.id);
+    const histories = await fetch(`${handle.baseUrl}/api/products/${productId}/keyword-import-batches`).then((response) => response.json());
+    assert.equal(histories.batches.length, 1);
+    assert.equal(histories.batches[0].original_filename, fileName);
+    const batchDetail = await fetch(`${handle.baseUrl}/api/products/${productId}/keyword-import-batches/${histories.batches[0].id}`).then((response) => response.json());
+    assert.equal(batchDetail.rows.length, 5);
+    assert.equal(batchDetail.rows[4].error_message, "缺少关键词。");
     const forced = await requestForm(handle.baseUrl, `/api/products/${productId}/keywords/import/seller-sprite`, formFor(buffer, { marketplace: "美国站", sourceAsin: "B0GL1XGNQM", periodEnd: "2026-07-26", mode: "update", force: true }));
     assert.equal(forced.response.status, 201);
   } finally { await stopTestServer(handle); }

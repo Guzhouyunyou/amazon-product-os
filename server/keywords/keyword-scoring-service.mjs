@@ -158,22 +158,28 @@ export function buildKeywordScoreSnapshot(db, productId) {
       keywordId: keyword.id, semantic_priority_score: semanticPriority, market_opportunity_score: marketResult.value,
       competitor_validation_score: competitorResult.value, final_research_priority_score: capped.value, market_data_coverage: Number(marketResult.coverage.toFixed(4)),
       latest_market_snapshot_id: market?.id || null, search_volume_tier: tiers.get(keyword.id) || "unknown", market, primaryCompetitor,
-      competitorCount: competitorResult.count, data_quality: { market: marketResult.explanation.status, market_coverage: Number(marketResult.coverage.toFixed(4)), market_core_metrics: marketResult.coreAvailable, competitor: competitorResult.explanation.status },
+       competitorCount: competitorResult.count, competitors,
+       data_quality: { market: marketResult.explanation.status, market_coverage: Number(marketResult.coverage.toFixed(4)), market_core_metrics: marketResult.coreAvailable, competitor: competitorResult.explanation.status },
       score_explanation: { version: KEYWORD_SCORE_VERSION, semantic: { score: semanticPriority, source: semantic?.source || "missing" }, market: { score: marketResult.value, ...marketResult.explanation }, competitor: { score: competitorResult.value, ...competitorResult.explanation }, final: { score: capped.value, formula: combined.formula, caps: capped.reasons } },
     };
   });
   return { keywords, rows, byKeyword: new Map(rows.map((item) => [item.keywordId, item])) };
 }
 
-export function recalculateKeywordScores(db, productId) {
+export function recalculateKeywordScores(db, productId, { keywordIds = null } = {}) {
   const snapshot = buildKeywordScoreSnapshot(db, productId);
+  const selectedIds = Array.isArray(keywordIds) && keywordIds.length ? new Set(keywordIds.map(Number)) : null;
   const update = db.prepare(`UPDATE keywords SET semantic_priority_score = ?, market_opportunity_score = ?, competitor_validation_score = ?, market_data_coverage = ?, latest_market_snapshot_id = ?, research_priority_score = ?, search_volume_tier = ?, score_version = ?, score_updated_at = CURRENT_TIMESTAMP WHERE id = ?`);
   db.exec("BEGIN");
   try {
-    for (const row of snapshot.rows) update.run(row.semantic_priority_score, row.market_opportunity_score, row.competitor_validation_score, row.market_data_coverage, row.latest_market_snapshot_id, row.final_research_priority_score, row.search_volume_tier, KEYWORD_SCORE_VERSION, row.keywordId);
+    for (const row of snapshot.rows) {
+      if (selectedIds && !selectedIds.has(row.keywordId)) continue;
+      update.run(row.semantic_priority_score, row.market_opportunity_score, row.competitor_validation_score, row.market_data_coverage, row.latest_market_snapshot_id, row.final_research_priority_score, row.search_volume_tier, KEYWORD_SCORE_VERSION, row.keywordId);
+    }
     db.exec("COMMIT");
   } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
-  return { productId, scoreVersion: KEYWORD_SCORE_VERSION, recalculatedCount: snapshot.rows.length, rows: snapshot.rows };
+  const rows = selectedIds ? snapshot.rows.filter((row) => selectedIds.has(row.keywordId)) : snapshot.rows;
+  return { productId, scoreVersion: KEYWORD_SCORE_VERSION, recalculatedCount: rows.length, rows };
 }
 
 export function buildAiMarketSummary(scoreRow) {

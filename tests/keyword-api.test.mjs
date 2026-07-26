@@ -103,6 +103,10 @@ async function main() {
     const afterReject = await request(baseUrl, `/api/products/${product.id}/keyword-workbench`);
     assert.equal(afterReject.body.keywords.find((item) => item.id === rejectKeyword.body.id).ad_status, "未投放");
     assert.equal(afterReject.body.keywords.find((item) => item.id === rejectKeyword.body.id).classification.review_status, "rejected");
+    const selectedRecalculation = await request(baseUrl, `/api/products/${product.id}/keywords/recalculate-scores`, { method: "POST", body: JSON.stringify({ keywordIds: [keywordId] }) });
+    assert.equal(selectedRecalculation.response.status, 200);
+    assert.equal(selectedRecalculation.body.recalculatedCount, 1);
+    assert.equal((await request(baseUrl, `/api/products/${product.id}/keyword-workbench`)).body.keywords.find((item) => item.id === keywordId).classification.review_status, "modified");
 
     const bulkKeyword = await request(baseUrl, "/api/records/keywords", { method: "POST", body: JSON.stringify({ product_id: product.id, keyword: "white card display stand", marketplace: product.marketplace, ad_status: "未投放" }) });
     await request(baseUrl, `/api/products/${product.id}/keywords/analyze`, { method: "POST", body: JSON.stringify({ keywordIds: [bulkKeyword.body.id] }) });

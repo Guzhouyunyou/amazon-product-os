@@ -20,7 +20,7 @@ import {
   PRODUCT_FIT_LABELS,
   REVIEW_LABELS,
 } from "./keywordConstants";
-import { confidence, downloadCsv, number, text } from "./keywordUtils";
+import { confidence, downloadCsv, number, percent, rank, rankSortValue, text } from "./keywordUtils";
 import KeywordAnalyzeDialog from "./KeywordAnalyzeDialog";
 import KeywordContextPanel from "./KeywordContextPanel";
 import KeywordImportModal from "./KeywordImportModal";
@@ -28,6 +28,7 @@ import KeywordImportSourceModal from "./KeywordImportSourceModal";
 import KeywordReviewDrawer from "./KeywordReviewDrawer";
 import KeywordRunHistory from "./KeywordRunHistory";
 import SellerSpriteImportModal from "./SellerSpriteImportModal";
+import KeywordImportHistory from "./KeywordImportHistory";
 
 const initialFilters = {
   query: "",
@@ -44,6 +45,14 @@ const initialFilters = {
   placement: "",
   override: "",
   classified: "",
+  marketData: "",
+  competitorData: "",
+  marketScore: "",
+  purchaseRate: "",
+  organicRank: "",
+  adRank: "",
+  freshness: "",
+  priority: "",
 };
 const fitRoleHint = `适配度
 完全适配：关键词直接描述本产品。
@@ -115,6 +124,7 @@ export default function KeywordWorkbench({
   const [importOpen, setImportOpen] = useState(false);
   const [importSource, setImportSource] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [importHistoryOpen, setImportHistoryOpen] = useState(false);
   const [analyzeRows, setAnalyzeRows] = useState(null);
   const [reviewRow, setReviewRow] = useState(null);
   const [deleteRow, setDeleteRow] = useState(null);
@@ -126,6 +136,7 @@ export default function KeywordWorkbench({
     primary: "",
   });
   const [busy, setBusy] = useState(false);
+  const [viewMode, setViewMode] = useState(() => localStorage.getItem("keyword-market-view-mode") || "compact");
   const notify = onNotice || (() => {});
   const showHeaderHint = (label, hint) => (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -148,6 +159,11 @@ export default function KeywordWorkbench({
     } finally {
       setBusy(false);
     }
+  };
+  const changeViewMode = (event) => {
+    const next = event.target.value;
+    setViewMode(next);
+    localStorage.setItem("keyword-market-view-mode", next);
   };
   const load = useCallback(
     async (signal) => {
@@ -236,7 +252,15 @@ export default function KeywordWorkbench({
                 ? Number(c?.manual_override) === 1
                 : Number(c?.manual_override) !== 1)) &&
             (!filters.classified ||
-              (filters.classified === "yes" ? Boolean(c) : !c))
+              (filters.classified === "yes" ? Boolean(c) : !c)) &&
+            (!filters.marketData || (filters.marketData === "yes" ? Boolean(row.market) : !row.market)) &&
+            (!filters.competitorData || (filters.competitorData === "yes" ? Number(row.competitorCount || 0) > 0 : Number(row.competitorCount || 0) === 0)) &&
+            (!filters.marketScore || (filters.marketScore === "available" ? row.market_opportunity_score !== null && row.market_opportunity_score !== undefined : row.market_opportunity_score === null || row.market_opportunity_score === undefined)) &&
+            (!filters.purchaseRate || (filters.purchaseRate === "has" ? row.market?.search_to_purchase_rate !== null && row.market?.search_to_purchase_rate !== undefined : row.market?.search_to_purchase_rate === null || row.market?.search_to_purchase_rate === undefined)) &&
+            (!filters.organicRank || (filters.organicRank === "ranked" ? Number(row.primaryCompetitor?.asin_organic_rank) > 0 : row.primaryCompetitor?.asin_organic_rank_status === filters.organicRank)) &&
+            (!filters.adRank || (filters.adRank === "ranked" ? Number(row.primaryCompetitor?.asin_ad_rank) > 0 : row.primaryCompetitor?.asin_ad_rank_status === filters.adRank)) &&
+            (!filters.priority || (filters.priority === "high" ? Number(row.final_research_priority_score ?? row.research_priority_score) >= 70 : filters.priority === "middle" ? Number(row.final_research_priority_score ?? row.research_priority_score) >= 40 && Number(row.final_research_priority_score ?? row.research_priority_score) < 70 : Number(row.final_research_priority_score ?? row.research_priority_score) < 40)) &&
+            (!filters.freshness || (row.market?.period_end && Math.floor((Date.now() - new Date(row.market.period_end).getTime()) / 86400000) <= Number(filters.freshness)))
           );
         })
         .sort((a, b) =>
@@ -244,6 +268,14 @@ export default function KeywordWorkbench({
             ? a.keyword.localeCompare(b.keyword)
             : sort === "volume"
               ? Number(b.search_volume || 0) - Number(a.search_volume || 0)
+              : sort === "purchase_rate"
+                ? Number(b.market?.search_to_purchase_rate ?? -1) - Number(a.market?.search_to_purchase_rate ?? -1)
+              : sort === "market"
+                ? Number(b.market_opportunity_score ?? -1) - Number(a.market_opportunity_score ?? -1)
+              : sort === "organic_rank"
+                ? rankSortValue(a.primaryCompetitor?.asin_organic_rank, a.primaryCompetitor?.asin_organic_rank_status) - rankSortValue(b.primaryCompetitor?.asin_organic_rank, b.primaryCompetitor?.asin_organic_rank_status)
+              : sort === "ad_rank"
+                ? rankSortValue(a.primaryCompetitor?.asin_ad_rank, a.primaryCompetitor?.asin_ad_rank_status) - rankSortValue(b.primaryCompetitor?.asin_ad_rank, b.primaryCompetitor?.asin_ad_rank_status)
               : sort === "confidence"
                 ? Number(b.classification?.ai_confidence || -1) -
                   Number(a.classification?.ai_confidence || -1)
@@ -363,6 +395,17 @@ export default function KeywordWorkbench({
       setBusy(false);
     }
   };
+  const recalculateScores = async (targetRows) => {
+    if (!targetRows.length || busy) return;
+    setBusy(true);
+    try {
+      const result = await requestJson(`/api/products/${product.id}/keywords/recalculate-scores`, {
+        method: "POST", body: { keywordIds: targetRows.map((row) => row.id) },
+      });
+      notify(`已重算 ${result.recalculatedCount} 条关键词评分；未调用 AI，人工审核未变更。`);
+      await afterMutation();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
+  };
   const remove = async () => {
     if (!deleteRow) return;
     setBusy(true);
@@ -439,6 +482,14 @@ export default function KeywordWorkbench({
             <FileUp size={16} />
             导入关键词数据
           </button>
+          <button className="secondary" onClick={() => setImportHistoryOpen(true)}>
+            <History size={16} />
+            导入历史
+          </button>
+          <select aria-label="关键词市场视图" value={viewMode} onChange={changeViewMode}>
+            <option value="compact">简洁视图</option>
+            <option value="complete">完整视图</option>
+          </select>
           <button className="primary" onClick={() => onCreate?.("keyword")}>
             <Plus size={16} />
             新增关键词
@@ -546,9 +597,37 @@ export default function KeywordWorkbench({
           <option value="yes">已有当前分类</option>
           <option value="no">未分析</option>
         </select>
+        <select value={filters.marketData} onChange={(event) => updateFilter("marketData", event.target.value)}>
+          <option value="">市场数据</option><option value="yes">有市场数据</option><option value="no">无市场数据</option>
+        </select>
+        <select value={filters.competitorData} onChange={(event) => updateFilter("competitorData", event.target.value)}>
+          <option value="">竞品数据</option><option value="yes">有竞品数据</option><option value="no">无竞品数据</option>
+        </select>
+        <select value={filters.marketScore} onChange={(event) => updateFilter("marketScore", event.target.value)}>
+          <option value="">市场机会分</option><option value="available">可计算</option><option value="missing">缺失 / 不足</option>
+        </select>
+        <select value={filters.purchaseRate} onChange={(event) => updateFilter("purchaseRate", event.target.value)}>
+          <option value="">搜索购买率</option><option value="has">有购买率</option><option value="missing">缺失购买率</option>
+        </select>
+        <select value={filters.organicRank} onChange={(event) => updateFilter("organicRank", event.target.value)}>
+          <option value="">自然排名</option><option value="ranked">已排名</option><option value="not_ranked_top_3_pages">前 3 页无排名</option><option value="missing">缺失</option>
+        </select>
+        <select value={filters.adRank} onChange={(event) => updateFilter("adRank", event.target.value)}>
+          <option value="">广告排名</option><option value="ranked">已排名</option><option value="not_ranked_top_3_pages">前 3 页无排名</option><option value="missing">缺失</option>
+        </select>
+        <select value={filters.priority} onChange={(event) => updateFilter("priority", event.target.value)}>
+          <option value="">最终优先级</option><option value="high">高（≥70）</option><option value="middle">中（40–69）</option><option value="low">低（&lt;40）</option>
+        </select>
+        <select value={filters.freshness} onChange={(event) => updateFilter("freshness", event.target.value)}>
+          <option value="">数据更新时间</option><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option>
+        </select>
         <select value={sort} onChange={(event) => setSort(event.target.value)}>
           <option value="priority">按研究优先级</option>
           <option value="volume">按搜索量</option>
+          <option value="purchase_rate">按搜索购买率</option>
+          <option value="market">按市场机会分</option>
+          <option value="organic_rank">按自然排名</option>
+          <option value="ad_rank">按广告排名</option>
           <option value="confidence">按置信度</option>
           <option value="keyword">按关键词</option>
         </select>
@@ -578,6 +657,14 @@ export default function KeywordWorkbench({
           </button>
           <button className="secondary" disabled={busy} onClick={bulkAccept}>
             接受待审核
+          </button>
+          <button className="secondary" disabled={busy} onClick={() => recalculateScores(selectedRows, "所选")}>
+            <RefreshCw size={16} />
+            重算所选评分
+          </button>
+          <button className="secondary" disabled={busy} onClick={() => downloadCsv(selectedRows)}>
+            <Download size={16} />
+            导出所选
           </button>
           <select
             value={batchValue.primary}
@@ -681,6 +768,10 @@ export default function KeywordWorkbench({
             <History size={16} />
             运行历史
           </button>
+          <button className="secondary" disabled={busy || !filtered.length} onClick={() => recalculateScores(filtered, "当前筛选")}>
+            <RefreshCw size={16} />
+            重算当前筛选评分
+          </button>
           <button className="secondary" onClick={() => downloadCsv(filtered)}>
             <Download size={16} />
             导出当前结果
@@ -701,11 +792,15 @@ export default function KeywordWorkbench({
                   onChange={selectVisible}
                 />
               </th>
-              <th>关键词</th>
-              <th>中文释义</th>
-              <th><HeaderHint label="搜索量" onShow={showHeaderHint("搜索量", fieldHints.searchVolume)} onHide={() => setActiveHeaderHint(null)} /></th>
-              <th><HeaderHint label="档位" onShow={showHeaderHint("档位", fieldHints.volumeTier)} onHide={() => setActiveHeaderHint(null)} /></th>
-              <th><HeaderHint label="竞争 / CPC" onShow={showHeaderHint("竞争 / CPC", fieldHints.competitionCpc)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th className="keyword-sticky-keyword">英文关键词</th>
+              <th className="keyword-sticky-translation">中文释义</th>
+              <th><HeaderHint label="月搜索量" onShow={showHeaderHint("月搜索量", fieldHints.searchVolume)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th>搜索购买率</th>
+              <th>市场机会分</th>
+              <th>竞品验证</th>
+              <th>自然 / 广告排名</th>
+              {viewMode === "complete" && <><th>PPC</th><th>需供比</th></>}
+              <th>最终优先级</th>
               <th><HeaderHint label="AI 主分类" onShow={showHeaderHint("AI 主分类", fieldHints.primaryCategory)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="R / I" onShow={showHeaderHint("R / I", fieldHints.relevanceIntent)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="适配 / 角色" onShow={showHeaderHint("适配 / 角色", fitRoleHint)} onHide={() => setActiveHeaderHint(null)} /></th>
@@ -729,21 +824,20 @@ export default function KeywordWorkbench({
                         onChange={() => toggle(row.id)}
                       />
                     </td>
-                    <td title={row.keyword}>
+                    <td className="keyword-sticky-keyword" title={row.keyword}>
                       <b>{row.keyword}</b>
                       <small>
-                        优先级 {number(row.research_priority_score)}
+                        语义分 {number(row.semantic_priority_score)}
                       </small>
                     </td>
-                    <td>{c?.ai_translation_zh || "—"}</td>
-                    <td>{number(row.search_volume)}</td>
-                    <td>{text(row.search_volume_tier)}</td>
-                    <td>
-                      {text(row.competition)} /{" "}
-                      {row.suggested_cpc
-                        ? `$${number(row.suggested_cpc, 2)}`
-                        : "—"}
-                    </td>
+                    <td className="keyword-sticky-translation">{c?.ai_translation_zh || "—"}</td>
+                    <td>{number(row.market?.monthly_search_volume ?? row.search_volume)}</td>
+                    <td>{percent(row.market?.search_to_purchase_rate)}</td>
+                    <td>{number(row.market_opportunity_score)}</td>
+                    <td><b>{number(row.competitor_validation_score)}</b><small>{row.competitorCount ? `${row.competitorCount} 个 ASIN` : "缺少验证数据"}</small></td>
+                    <td><span>{rank(row.primaryCompetitor?.asin_organic_rank, row.primaryCompetitor?.asin_organic_rank_status)}</span><small>{rank(row.primaryCompetitor?.asin_ad_rank, row.primaryCompetitor?.asin_ad_rank_status)}</small></td>
+                    {viewMode === "complete" && <><td>{row.market?.ppc_phrase_bid === null || row.market?.ppc_phrase_bid === undefined ? "—" : `$${number(row.market.ppc_phrase_bid, 2)}`}</td><td>{number(row.market?.demand_supply_ratio, 2)}</td></>}
+                    <td><b>{number(row.final_research_priority_score ?? row.research_priority_score)}</b><small>{text(row.score_explanation?.final?.formula)}</small></td>
                     <td>
                       {badge(
                         "category",
@@ -812,7 +906,7 @@ export default function KeywordWorkbench({
               })
             ) : (
               <tr>
-                <td colSpan="14">
+                <td colSpan={viewMode === "complete" ? "19" : "17"}>
                   <div className="keyword-empty-state">
                     <Search size={26} />
                     <p>没有符合当前筛选条件的关键词。</p>
@@ -867,6 +961,13 @@ export default function KeywordWorkbench({
           runs={workbench.recentRuns}
           notify={notify}
           onClose={() => setHistoryOpen(false)}
+        />
+      )}{" "}
+      {importHistoryOpen && (
+        <KeywordImportHistory
+          productId={product.id}
+          notify={notify}
+          onClose={() => setImportHistoryOpen(false)}
         />
       )}{" "}
       {analyzeRows && (

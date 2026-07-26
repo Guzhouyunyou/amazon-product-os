@@ -7,7 +7,7 @@ import {
   PRIMARY_CATEGORY_LABELS,
   PRODUCT_FIT_LABELS,
 } from "./keywordConstants";
-import { confidence, dateTime, number, text } from "./keywordUtils";
+import { confidence, dateTime, number, percent, rank, text } from "./keywordUtils";
 
 const options = (items) =>
   Object.entries(items).map(([value, label]) => (
@@ -152,6 +152,23 @@ export default function KeywordReviewDrawer({
                 </dd>
               </div>
             </dl>
+          </section>
+          <section className="keyword-review-section">
+            <h3>市场情报与评分</h3>
+            <dl className="keyword-definition-grid">
+              <div><dt>市场需求</dt><dd>月搜索量 {number(row.market?.monthly_search_volume)} · 购买率 {percent(row.market?.search_to_purchase_rate)}</dd></div>
+              <div><dt>市场竞争</dt><dd>商品数 {number(row.market?.product_count)} · PPC {row.market?.ppc_phrase_bid === null || row.market?.ppc_phrase_bid === undefined ? "—" : `$${number(row.market.ppc_phrase_bid, 2)}`}</dd></div>
+              <div><dt>市场集中度</dt><dd>Top3 点击 {percent(row.market?.top3_click_share)} · 转化 {percent(row.market?.top3_conversion_share)}</dd></div>
+              <div><dt>数据质量 / 更新</dt><dd>{text(row.data_quality?.market)} / {row.market?.period_end || "—"}</dd></div>
+              <div><dt>语义优先分</dt><dd>{number(row.semantic_priority_score)}</dd></div>
+              <div><dt>市场机会分</dt><dd>{number(row.market_opportunity_score)}</dd></div>
+              <div><dt>竞品验证分</dt><dd>{number(row.competitor_validation_score)}</dd></div>
+              <div><dt>最终研究优先级</dt><dd>{number(row.final_research_priority_score ?? row.research_priority_score)}</dd></div>
+            </dl>
+            <p className="keyword-ai-reason">{row.score_explanation?.market?.message || "市场机会分基于最新有效市场快照计算。"}<br />{row.score_explanation?.competitor?.message || `竞品验证已汇总 ${row.competitorCount || 0} 个来源 ASIN。`}</p>
+            <p className="keyword-ai-reason">市场说明：{classification?.ai_market_note || "—"}</p>
+            <h4>多个竞品 ASIN 表现</h4>
+            {row.competitors?.length ? <div className="keyword-competitor-list">{row.competitors.map((item) => <article key={`${item.source_asin}-${item.id}`}><b>{item.source_asin}</b><span>流量 {percent(item.asin_traffic_share)} · 自然 {rank(item.asin_organic_rank, item.asin_organic_rank_status)} · 广告 {rank(item.asin_ad_rank, item.asin_ad_rank_status)}</span></article>)}</div> : <p className="keyword-metadata">缺少竞品 ASIN 快照。</p>}
           </section>
           {classification ? (
             <>
