@@ -77,6 +77,33 @@ export function runKeywordMigrations(db) {
     CREATE INDEX IF NOT EXISTS idx_keyword_classifications_run ON keyword_classifications(run_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_classifications_current ON keyword_classifications(keyword_id) WHERE is_current = 1;
 
+    CREATE TABLE IF NOT EXISTS keyword_classification_run_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER NOT NULL,
+      batch_index INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      keyword_ids_json TEXT NOT NULL DEFAULT '[]',
+      total_count INTEGER NOT NULL DEFAULT 0,
+      processed_count INTEGER NOT NULL DEFAULT 0,
+      success_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      request_ids_json TEXT NOT NULL DEFAULT '[]',
+      failed_keyword_ids_json TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT NOT NULL DEFAULT '',
+      started_at TEXT NOT NULL DEFAULT '',
+      completed_at TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(run_id) REFERENCES keyword_classification_runs(id),
+      UNIQUE(run_id, batch_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keyword_classification_run_batches_run
+      ON keyword_classification_run_batches(run_id, batch_index);
+
     CREATE TABLE IF NOT EXISTS keyword_import_batches (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       product_id INTEGER NOT NULL,
@@ -221,6 +248,13 @@ export function runKeywordMigrations(db) {
     ["provider", "TEXT NOT NULL DEFAULT 'mock'"], ["request_count", "INTEGER NOT NULL DEFAULT 0"],
     ["input_tokens", "INTEGER NOT NULL DEFAULT 0"], ["output_tokens", "INTEGER NOT NULL DEFAULT 0"],
     ["total_tokens", "INTEGER NOT NULL DEFAULT 0"], ["request_ids_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ].forEach(([column, definition]) => ensureColumn(db, "keyword_classification_runs", column, definition));
+  ensureColumn(db, "keyword_classification_run_batches", "failed_keyword_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+  [
+    ["processed_count", "INTEGER NOT NULL DEFAULT 0"], ["skipped_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["total_batches", "INTEGER NOT NULL DEFAULT 0"], ["completed_batches", "INTEGER NOT NULL DEFAULT 0"],
+    ["current_batch", "INTEGER NOT NULL DEFAULT 0"], ["task_type", "TEXT NOT NULL DEFAULT 'single'"],
+    ["cancel_requested", "INTEGER NOT NULL DEFAULT 0"],
   ].forEach(([column, definition]) => ensureColumn(db, "keyword_classification_runs", column, definition));
   [
     ["provider", "TEXT NOT NULL DEFAULT 'mock'"], ["request_id", "TEXT NOT NULL DEFAULT ''"],

@@ -80,6 +80,7 @@ export class DeepSeekKeywordClassifier {
   getClient() { if (!this.config.apiKey) throw new ClassifierConfigurationError(); if (!this.client) this.client = this.clientFactory({ apiKey: this.config.apiKey, baseURL: this.config.baseUrl, timeout: this.config.requestTimeoutMs, maxRetries: 0 }); return this.client; }
   async classifyKeywords({ product, context, keywords, signal }) {
     if (!keywords.length) return { items: [], invalid: [], usage: {}, requestId: "", attempts: 0 };
+    if (keywords.length > 40) throw new DeepSeekClassifierError("单个 DeepSeek 分类请求最多 40 个关键词。", { code: "deepseek_batch_too_large" });
     const input = buildDeepSeekPromptInput({ product, context, keywords }); const messages = buildMessages(input); let lastError;
     for (let attempt = 0; attempt <= this.config.maxRetries; attempt += 1) {
       try {

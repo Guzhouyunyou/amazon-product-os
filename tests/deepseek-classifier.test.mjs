@@ -23,6 +23,13 @@ test("DeepSeek 分类器解析合法 JSON 并仅读取 content", async () => {
   assert.equal(result.items.length, 2); assert.equal(result.invalid.length, 0); assert.equal(result.items[0].translationZh, "卡牌展示架"); assert.equal(result.usage.totalTokens, 20); assert.equal(result.requestId, "req-test");
 });
 
+test("DeepSeek 单次请求硬性限制为 40 个关键词", async () => {
+  const testCase = classifierFor([response(JSON.stringify({ items: [] }))]);
+  const oversized = Array.from({ length: 41 }, (_, index) => ({ id: index + 1, keyword: `keyword ${index + 1}` }));
+  await assert.rejects(() => testCase.classifier.classifyKeywords({ product, context, keywords: oversized }), (error) => error instanceof DeepSeekClassifierError && error.code === "deepseek_batch_too_large");
+  assert.equal(testCase.calls(), 0);
+});
+
 test("DeepSeek 中文释义缺失或超长不会阻断分类保存", async () => {
   const tooLong = "卡".repeat(81);
   const testCase = classifierFor([response(JSON.stringify({ items: [item(keywords[0], { translation_zh: undefined }), item(keywords[1], { translation_zh: tooLong })] }))]);

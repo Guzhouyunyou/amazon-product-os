@@ -20,6 +20,7 @@ const CONTEXT_ARRAY_FIELDS = [
   "use_scenarios", "core_functions", "unsupported_functions", "irrelevant_objects", "conditional_objects",
 ];
 const MAX_BATCH_SIZE = 40;
+const BULK_TASK_BATCH_SIZE = 40;
 const MAX_KEYWORD_LENGTH = 200;
 const DEEPSEEK_MODELS = new Set(["deepseek-v4-flash", "deepseek-v4-pro"]);
 const envFilePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env");
@@ -156,9 +157,147 @@ async function classifyInBatches({ classifier, product, context, keywords }) {
   return { items, failures, requestCount, inputTokens, outputTokens, totalTokens, requestIds };
 }
 
+function chunkIds(ids, size = BULK_TASK_BATCH_SIZE) {
+  const batches = [];
+  for (let index = 0; index < ids.length; index += size) batches.push(ids.slice(index, index + size));
+  return batches;
+}
+
+function eligibleUnclassifiedKeywords(db, productId, ids = null) {
+  const keywords = ids?.length
+    ? db.prepare(`SELECT * FROM keywords WHERE product_id = ? AND id IN (${ids.map(() => "?").join(",")}) ORDER BY id`).all(productId, ...ids)
+    : db.prepare("SELECT * FROM keywords WHERE product_id = ? ORDER BY id").all(productId);
+  const current = currentClassificationsForKeywords(db, keywords.map((item) => item.id));
+  return keywords.filter((keyword) => !current.get(keyword.id));
+}
+
+function publicTaskBatch(row) {
+  if (!row) return null;
+  const { keyword_ids_json, request_ids_json, ...rest } = row;
+  return { ...rest, keyword_ids: parseStringArray(keyword_ids_json).map(Number).filter(Number.isInteger), request_ids: parseStringArray(request_ids_json) };
+}
+
 export function installKeywordRoutes({ app, db, classifier: suppliedClassifier } = {}) {
   let classifier = suppliedClassifier || createKeywordClassifier({ config: getKeywordClassifierConfig() });
+  const activeBulkTasks = new Map();
   const classifierPublicConfig = () => publicClassifierConfig(classifier.config);
+
+  const summarizeBulkRun = (runId) => {
+    const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(runId);
+    if (!run) return null;
+    const totals = db.prepare(`SELECT
+      COUNT(*) AS total_batches,
+      SUM(CASE WHEN status NOT IN ('pending', 'running') THEN 1 ELSE 0 END) AS completed_batches,
+      SUM(processed_count) AS processed_count, SUM(success_count) AS success_count,
+      SUM(failed_count) AS failed_count, SUM(skipped_count) AS skipped_count,
+      SUM(request_count) AS request_count, SUM(input_tokens) AS input_tokens,
+      SUM(output_tokens) AS output_tokens, SUM(total_tokens) AS total_tokens
+      FROM keyword_classification_run_batches WHERE run_id = ?`).get(runId);
+    const batches = db.prepare("SELECT * FROM keyword_classification_run_batches WHERE run_id = ? ORDER BY batch_index").all(runId);
+    const requestIds = [...new Set(batches.flatMap((batch) => parseStringArray(batch.request_ids_json)))];
+    const terminal = Number(totals.completed_batches || 0) >= Number(totals.total_batches || 0);
+    let status = run.status;
+    if (Number(run.cancel_requested) === 1) status = "cancelled";
+    else if (terminal) status = Number(totals.failed_count || 0) ? (Number(totals.success_count || 0) ? "partial_failed" : "failed") : "completed";
+    db.prepare(`UPDATE keyword_classification_runs SET status = ?, processed_count = ?, success_count = ?, failed_count = ?, skipped_count = ?,
+      total_batches = ?, completed_batches = ?, request_count = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, request_ids_json = ?,
+      completed_at = CASE WHEN ? IN ('completed', 'partial_failed', 'failed', 'cancelled') THEN COALESCE(NULLIF(completed_at, ''), CURRENT_TIMESTAMP) ELSE '' END
+      WHERE id = ?`).run(
+      status, Number(totals.processed_count || 0), Number(totals.success_count || 0), Number(totals.failed_count || 0), Number(totals.skipped_count || 0),
+      Number(totals.total_batches || 0), Number(totals.completed_batches || 0), Number(totals.request_count || 0), Number(totals.input_tokens || 0), Number(totals.output_tokens || 0), Number(totals.total_tokens || 0), JSON.stringify(requestIds), status, runId,
+    );
+    return db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(runId);
+  };
+
+  const saveTaskSuggestions = ({ product, context, run, scoreSnapshot, suggestions }) => {
+    const allProductKeywords = persistDerivedKeywordFields(db, product.id);
+    const keywordById = new Map(allProductKeywords.map((item) => [item.id, item]));
+    let saved = 0; const skippedIds = [];
+    transaction(db, () => {
+      const clearCurrent = db.prepare("UPDATE keyword_classifications SET is_current = 0, updated_at = CURRENT_TIMESTAMP WHERE keyword_id = ? AND is_current = 1");
+      const insert = db.prepare(`INSERT INTO keyword_classifications (
+        product_id, keyword_id, run_id, taxonomy_version, prompt_version, model, provider, request_id, input_tokens, output_tokens, total_tokens, context_version,
+        ai_primary_category, ai_subcategories_json, ai_relevance_level, ai_purchase_intent_level, ai_product_fit, ai_ad_role, ai_negative_level, ai_roots_json,
+        ai_confidence, ai_reason, ai_translation_zh, ai_market_note, ai_review_required, input_snapshot_json, is_current
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
+      const updateKeyword = db.prepare("UPDATE keywords SET last_classified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
+      for (const suggestion of suggestions) {
+        const keyword = keywordById.get(suggestion.keywordId);
+        if (!keyword || classificationRecord(db, suggestion.keywordId)) { skippedIds.push(suggestion.keywordId); continue; }
+        const marketSummary = buildAiMarketSummary(scoreSnapshot.byKeyword.get(keyword.id));
+        clearCurrent.run(keyword.id);
+        insert.run(product.id, keyword.id, run.id, run.taxonomy_version, run.prompt_version, classifier.config.model, classifier.config.provider,
+          suggestion.audit?.requestId || "", suggestion.audit?.inputTokens || 0, suggestion.audit?.outputTokens || 0, suggestion.audit?.totalTokens || 0,
+          Number(context.context_version || 0), suggestion.primaryCategory, JSON.stringify(suggestion.subcategories), suggestion.relevanceLevel,
+          suggestion.purchaseIntentLevel, suggestion.productFit, suggestion.adRole, suggestion.negativeLevel, JSON.stringify(suggestion.roots),
+          suggestion.confidence, suggestion.reason, suggestion.translationZh || "", suggestion.marketNote || "", suggestion.reviewRequired ? 1 : 0,
+          JSON.stringify({ product: { id: product.id, code: product.code, name: product.name, category: product.category, marketplace: product.marketplace }, context, keyword: { id: keyword.id, keyword: keyword.keyword, normalized_keyword: keyword.normalized_keyword }, market: marketSummary }));
+        updateKeyword.run(keyword.id); saved += 1;
+      }
+    });
+    return { saved, skippedIds };
+  };
+
+  const executeBulkRun = async (runId) => {
+    const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(runId);
+    if (!run || !["pending", "running"].includes(run.status)) return;
+    const product = db.prepare("SELECT * FROM products WHERE id = ?").get(run.product_id);
+    if (!product) return;
+    const context = publicContextOrDefault(db, product.id);
+    db.prepare("UPDATE keyword_classification_runs SET status = 'running', started_at = COALESCE(NULLIF(started_at, ''), CURRENT_TIMESTAMP) WHERE id = ?").run(runId);
+    const batches = db.prepare("SELECT * FROM keyword_classification_run_batches WHERE run_id = ? AND status = 'pending' ORDER BY batch_index").all(runId);
+    for (const batch of batches) {
+      const latestRun = db.prepare("SELECT cancel_requested FROM keyword_classification_runs WHERE id = ?").get(runId);
+      if (Number(latestRun?.cancel_requested) === 1) {
+        db.prepare("UPDATE keyword_classification_run_batches SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE run_id = ? AND status = 'pending'").run(runId);
+        summarizeBulkRun(runId); return;
+      }
+      db.prepare("UPDATE keyword_classification_runs SET current_batch = ? WHERE id = ?").run(batch.batch_index, runId);
+      db.prepare("UPDATE keyword_classification_run_batches SET status = 'running', started_at = CURRENT_TIMESTAMP WHERE id = ?").run(batch.id);
+      const requestedIds = parseStringArray(batch.keyword_ids_json).map(Number).filter(Number.isInteger);
+      const keywords = eligibleUnclassifiedKeywords(db, product.id, requestedIds);
+      const skippedIds = requestedIds.filter((id) => !keywords.some((keyword) => keyword.id === id));
+      let suggestions = []; let failedIds = []; let savedCount = 0; let requestCount = 0; let inputTokens = 0; let outputTokens = 0; let totalTokens = 0; let requestIds = []; let errorMessage = "";
+      if (keywords.length) {
+        try {
+          const scoreSnapshot = buildKeywordScoreSnapshot(db, product.id);
+          const adTerms = db.prepare("SELECT * FROM ad_search_terms WHERE product_id = ?").all(product.id);
+          const enriched = keywords.map((keyword) => ({ ...keyword, ad_metrics: aggregateAdMetrics(keyword, adTerms), ...buildAiMarketSummary(scoreSnapshot.byKeyword.get(keyword.id)) }));
+          const result = await classifier.classifyKeywords({ product, context, keywords: enriched });
+          requestCount = Math.max(1, Number(result.attempts || 1)); inputTokens = Number(result.usage?.inputTokens || 0); outputTokens = Number(result.usage?.outputTokens || 0); totalTokens = Number(result.usage?.totalTokens || 0);
+          requestIds = result.requestId ? [String(result.requestId).slice(0, 200)] : [];
+          suggestions = (result.items || []).map((item) => ({ ...item, audit: { requestId: result.requestId || "", inputTokens, outputTokens, totalTokens } }));
+          const suggestedIds = new Set(suggestions.map((item) => item.keywordId));
+          failedIds = [...new Set([...(result.invalid || []).map((item) => Number(item.keywordId)).filter(Number.isInteger), ...keywords.filter((keyword) => !suggestedIds.has(keyword.id)).map((keyword) => keyword.id)])];
+          const saved = saveTaskSuggestions({ product, context, run: db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(runId), scoreSnapshot, suggestions });
+          savedCount = saved.saved;
+          skippedIds.push(...saved.skippedIds);
+        } catch (error) {
+          failedIds = keywords.map((keyword) => keyword.id);
+          errorMessage = error instanceof ClassifierConfigurationError ? error.message : (error?.code === "deepseek_auth_failed" ? "DeepSeek 鉴权或权限配置无效。" : (error?.message || "分类请求失败。"));
+        }
+      }
+      const successCount = Math.max(0, savedCount);
+      const failedCount = failedIds.length;
+      const status = failedCount ? (successCount || skippedIds.length ? "partial_failed" : "failed") : "completed";
+      db.prepare(`UPDATE keyword_classification_run_batches SET status = ?, processed_count = ?, success_count = ?, failed_count = ?, skipped_count = ?,
+        request_count = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, request_ids_json = ?, failed_keyword_ids_json = ?, error_message = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?`).run(
+        status, requestedIds.length, successCount, failedCount, skippedIds.length, requestCount, inputTokens, outputTokens, totalTokens,
+        JSON.stringify(requestIds), JSON.stringify(failedIds), errorMessage, batch.id,
+      );
+      summarizeBulkRun(runId);
+    }
+    recalculateKeywordScores(db, run.product_id);
+    summarizeBulkRun(runId);
+  };
+
+  const scheduleBulkRun = (runId) => {
+    if (activeBulkTasks.has(runId)) return;
+    const task = Promise.resolve().then(() => executeBulkRun(runId)).catch(() => {
+      db.prepare("UPDATE keyword_classification_runs SET status = 'failed', error_message = '关键词批量分类任务失败。', completed_at = CURRENT_TIMESTAMP WHERE id = ?").run(runId);
+    }).finally(() => activeBulkTasks.delete(runId));
+    activeBulkTasks.set(runId, task);
+  };
   app.get("/api/keyword-classifier", (_req, res) => res.json({ classifier: classifierPublicConfig() }));
   app.put("/api/keyword-classifier/model", (req, res) => {
     const model = String(req.body?.model || "").trim();
@@ -317,7 +456,9 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
       rejected: rows.filter((item) => item.classification?.review_status === "rejected").length,
     };
     const recentRuns = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? ORDER BY id DESC LIMIT 20").all(product.id).map(toPublicRun);
-    res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, classifier: classifierPublicConfig(), adAggregation: { available: true, source: "ad_search_terms" } });
+    const activeClassificationRun = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? AND task_type = 'bulk_unclassified' AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1").get(product.id);
+    const latestBulkClassificationRun = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? AND task_type = 'bulk_unclassified' ORDER BY id DESC LIMIT 1").get(product.id);
+    res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, activeClassificationRun: toPublicRun(activeClassificationRun), latestBulkClassificationRun: toPublicRun(latestBulkClassificationRun), classifier: classifierPublicConfig(), adAggregation: { available: true, source: "ad_search_terms" } });
   });
 
   app.post("/api/products/:productId/keywords/recalculate-scores", (req, res) => {
@@ -401,6 +542,72 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
       updateRun(db, runId, { status: "failed", successCount, failedCount: Math.max(1, failures.length), errorMessage: "关键词分类任务失败。" });
       res.status(500).json({ error: "关键词分类任务失败。", runId });
     }
+  });
+
+  app.post("/api/products/:productId/keywords/classify-all-unclassified", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const active = db.prepare("SELECT id FROM keyword_classification_runs WHERE product_id = ? AND task_type = 'bulk_unclassified' AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1").get(product.id);
+    if (active) return res.status(409).json({ error: "当前产品已有关键词批量分析任务正在运行。", runId: active.id });
+    const keywords = eligibleUnclassifiedKeywords(db, product.id);
+    if (!keywords.length) return res.status(400).json({ error: "没有可分析的未分类关键词。" });
+    const context = publicContextOrDefault(db, product.id);
+    const snapshot = { taskType: "bulk_unclassified", product: { id: product.id, code: product.code, name: product.name, category: product.category, marketplace: product.marketplace }, context, keywordIds: keywords.map((keyword) => keyword.id), batchSize: BULK_TASK_BATCH_SIZE };
+    const batches = chunkIds(keywords.map((keyword) => keyword.id));
+    const result = transaction(db, () => {
+      const created = db.prepare(`INSERT INTO keyword_classification_runs (product_id, taxonomy_version, prompt_version, model, provider, status, total_count, total_batches, task_type, input_snapshot_json)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, 'bulk_unclassified', ?)`)
+        .run(product.id, String(classifier.config.taxonomyVersion || "kw-taxonomy-v1").slice(0, 80), String(classifier.config.promptVersion || "mock-classifier-v1").slice(0, 80), classifier.config.model, classifier.config.provider, keywords.length, batches.length, JSON.stringify(snapshot));
+      const runId = Number(created.lastInsertRowid);
+      const insertBatch = db.prepare("INSERT INTO keyword_classification_run_batches (run_id, batch_index, keyword_ids_json, total_count) VALUES (?, ?, ?, ?)");
+      batches.forEach((ids, index) => insertBatch.run(runId, index + 1, JSON.stringify(ids), ids.length));
+      return runId;
+    });
+    scheduleBulkRun(result);
+    const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(result);
+    res.status(202).json({ run: toPublicRun(run), runId: result, batchSize: BULK_TASK_BATCH_SIZE });
+  });
+
+  app.get("/api/products/:productId/keywords/classification-runs/:runId", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ? AND product_id = ?").get(numericId(req.params.runId), product.id);
+    if (!run) return res.status(404).json({ error: "未找到该产品的分析任务。" });
+    const batches = db.prepare("SELECT * FROM keyword_classification_run_batches WHERE run_id = ? ORDER BY batch_index").all(run.id).map(publicTaskBatch);
+    res.json({ run: toPublicRun(run), batches });
+  });
+
+  app.post("/api/products/:productId/keywords/classification-runs/:runId/retry-failed", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const sourceRun = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ? AND product_id = ?").get(numericId(req.params.runId), product.id);
+    if (!sourceRun || !["partial_failed", "failed"].includes(sourceRun.status)) return res.status(400).json({ error: "仅部分失败或失败任务可以重试失败项。" });
+    const active = db.prepare("SELECT id FROM keyword_classification_runs WHERE product_id = ? AND task_type = 'bulk_unclassified' AND status IN ('pending', 'running') LIMIT 1").get(product.id);
+    if (active) return res.status(409).json({ error: "当前产品已有关键词批量分析任务正在运行。", runId: active.id });
+    const failedIds = [...new Set(db.prepare("SELECT failed_keyword_ids_json FROM keyword_classification_run_batches WHERE run_id = ?").all(sourceRun.id).flatMap((batch) => parseStringArray(batch.failed_keyword_ids_json).map(Number).filter(Number.isInteger)))];
+    const keywords = eligibleUnclassifiedKeywords(db, product.id, failedIds);
+    if (!keywords.length) return res.status(400).json({ error: "没有仍可重试的失败关键词。" });
+    const batches = chunkIds(keywords.map((keyword) => keyword.id));
+    const snapshot = { taskType: "bulk_unclassified_retry", retryOfRunId: sourceRun.id, keywordIds: keywords.map((keyword) => keyword.id), batchSize: BULK_TASK_BATCH_SIZE };
+    const result = transaction(db, () => {
+      const created = db.prepare(`INSERT INTO keyword_classification_runs (product_id, taxonomy_version, prompt_version, model, provider, status, total_count, total_batches, task_type, input_snapshot_json)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, 'bulk_unclassified', ?)`)
+        .run(product.id, sourceRun.taxonomy_version, sourceRun.prompt_version, classifier.config.model, classifier.config.provider, keywords.length, batches.length, JSON.stringify(snapshot));
+      const runId = Number(created.lastInsertRowid); const insertBatch = db.prepare("INSERT INTO keyword_classification_run_batches (run_id, batch_index, keyword_ids_json, total_count) VALUES (?, ?, ?, ?)");
+      batches.forEach((ids, index) => insertBatch.run(runId, index + 1, JSON.stringify(ids), ids.length)); return runId;
+    });
+    scheduleBulkRun(result);
+    res.status(202).json({ runId: result, run: toPublicRun(db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(result)) });
+  });
+
+  app.post("/api/products/:productId/keywords/classification-runs/:runId/cancel", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ? AND product_id = ? AND task_type = 'bulk_unclassified'").get(numericId(req.params.runId), product.id);
+    if (!run) return res.status(404).json({ error: "未找到该批量分析任务。" });
+    if (!["pending", "running"].includes(run.status)) return res.status(409).json({ error: "该任务已结束，不能取消。" });
+    db.prepare("UPDATE keyword_classification_runs SET cancel_requested = 1 WHERE id = ?").run(run.id);
+    res.json({ run: toPublicRun(db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(run.id)) });
   });
 
   app.get("/api/products/:productId/keyword-runs", (req, res) => {

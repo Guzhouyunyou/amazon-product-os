@@ -72,6 +72,13 @@ Listing 收录：主要用于自然收录，不据此直接加大广告。
 否定候选：可能应排除的低相关或低价值词。`;
 const fieldHints = {
   searchVolume: "关键词在目标站点的月度搜索次数；未导入时显示为 —。",
+  purchaseRate: "搜索购买率 = 购买量 ÷ 搜索量，反映该搜索词的市场购买倾向；不是本产品 Listing 的转化率。",
+  marketOpportunity: "由程序根据最新有效市场快照计算的 0–100 分机会值，综合搜索需求、购买倾向、竞争和供需等信号；不是 AI 主观打分。缺少关键市场数据时分数会受限或显示为 —。",
+  competitorValidation: "由同一关键词关联的来源 ASIN 表现聚合得出，用于验证竞品是否实际获得流量与排名；“缺少验证数据”表示没有可用 ASIN 快照，不等于表现为 0。",
+  ranks: "自然 / 广告排名分别来自最近有效竞品 ASIN 快照。#数字表示已排名；“前 3 页无排名”与“—（缺失）”不同，不能把它们当作排名 0。",
+  ppc: "卖家精灵报告中的 PPC 建议竞价，用于评估广告点击成本和测试预算；不是实际广告花费，也不会自动修改广告活动。",
+  demandSupply: "需供比反映搜索需求与可供商品量的相对关系，通常数值越高代表需求相对供给更强；应结合搜索量、竞争和产品适配度一起判断。",
+  finalPriority: "研究优先级由程序组合语义优先分、市场机会分和竞品验证分计算。R0/R1、无关词、不适配词和强否定词会被硬性限分，不能因高搜索量自动升为高优先级。",
   volumeTier: "系统按当前产品关键词的搜索量相对分布划分：S 最高、A/B/C/D 依次降低；unknown 表示缺少搜索量。",
   competitionCpc: "竞争度为导入的竞争强弱；CPC 为建议单次点击出价，仅用于广告评估，不决定语义分类。",
   primaryCategory: "AI 基于原始英文关键词和产品上下文给出的语义归类，例如核心精准词、属性精准词、邻近类目或无关词。",
@@ -192,7 +199,14 @@ export default function KeywordWorkbench({
     load(controller.signal);
     return () => controller.abort();
   }, [load]);
+  useEffect(() => {
+    const active = workbench?.activeClassificationRun;
+    if (!active || !["pending", "running"].includes(active.status)) return undefined;
+    const timer = setInterval(() => load(), 900);
+    return () => clearInterval(timer);
+  }, [workbench?.activeClassificationRun?.id, workbench?.activeClassificationRun?.status, load]);
   const rows = workbench?.keywords || [];
+  const keywordContext = workbench?.context || {};
   const metrics = useMemo(
     () => ({
       total: rows.length,
@@ -286,6 +300,9 @@ export default function KeywordWorkbench({
   );
   const visibleIds = new Set(filtered.map((row) => row.id));
   const selectedRows = filtered.filter((row) => selected.has(row.id));
+  const unclassifiedRows = rows.filter((row) => !row.classification);
+  const activeBulkRun = workbench?.activeClassificationRun;
+  const latestBulkRun = workbench?.latestBulkClassificationRun;
   const applyMetric = (key) => {
     const map = {
       total: {},
@@ -316,6 +333,17 @@ export default function KeywordWorkbench({
         ? new Set()
         : new Set(filtered.map((row) => row.id)),
     );
+  const applyQuickSelection = (value) => {
+    const choices = {
+      page: filtered,
+      filtered,
+      unclassified: unclassifiedRows,
+      pending: rows.filter((row) => row.classification?.review_status === "pending_review"),
+      low: rows.filter((row) => row.classification && Number(row.classification.ai_confidence) < 0.75),
+      clear: [],
+    };
+    setSelected(new Set((choices[value] || []).map((row) => row.id)));
+  };
   const afterMutation = async () => {
     await load();
     await onRefreshBootstrap?.();
@@ -404,6 +432,33 @@ export default function KeywordWorkbench({
       });
       notify(`已重算 ${result.recalculatedCount} 条关键词评分；未调用 AI，人工审核未变更。`);
       await afterMutation();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
+  };
+  const startAllUnclassified = async () => {
+    if (busy || activeBulkRun || !unclassifiedRows.length) return;
+    setBusy(true);
+    try {
+      const result = await requestJson(`/api/products/${product.id}/keywords/classify-all-unclassified`, { method: "POST", body: {} });
+      notify(`已启动总分析任务：${result.run.total_count} 条关键词，按每批最多 ${result.batchSize} 条串行处理。`);
+      await load();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
+  };
+  const retryFailedRun = async () => {
+    if (busy || !latestBulkRun?.id) return;
+    setBusy(true);
+    try {
+      const result = await requestJson(`/api/products/${product.id}/keywords/classification-runs/${latestBulkRun.id}/retry-failed`, { method: "POST", body: {} });
+      notify(`已启动失败项重试任务：${result.run.total_count} 条。`);
+      await load();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
+  };
+  const cancelBulkRun = async () => {
+    if (busy || !activeBulkRun?.id) return;
+    setBusy(true);
+    try {
+      await requestJson(`/api/products/${product.id}/keywords/classification-runs/${activeBulkRun.id}/cancel`, { method: "POST", body: {} });
+      notify("已请求取消；当前批次完成后不会继续启动后续批次。");
+      await load();
     } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
   };
   const remove = async () => {
@@ -529,14 +584,31 @@ export default function KeywordWorkbench({
             {workbench.contextComplete ? "已完整" : "待完善"}
           </span>
           <small>
-            {workbench.context.standard_name || "未填写产品标准名称"} ·{" "}
-            {workbench.context.product_form || "未填写产品形态"}
+            {keywordContext.standard_name || "未填写产品标准名称"} ·{" "}
+            {keywordContext.product_form || "未填写产品形态"}
           </small>
         </div>
         <button className="table-edit" onClick={() => setContextOpen(true)}>
           配置上下文
         </button>
       </section>
+      {(activeBulkRun || ["partial_failed", "failed"].includes(latestBulkRun?.status)) && (
+        <section className="keyword-context-summary">
+          <div>
+            <b>{activeBulkRun ? "批量分析正在执行" : "批量分析存在失败项"}</b>
+            <small>
+              {activeBulkRun
+                ? `正在分析 ${activeBulkRun.processed_count || 0} / ${activeBulkRun.total_count} · 当前批次 ${activeBulkRun.current_batch || 1} / ${activeBulkRun.total_batches || 1} · 成功 ${activeBulkRun.success_count || 0} · 失败 ${activeBulkRun.failed_count || 0}`
+                : `任务 #${latestBulkRun.id} · 成功 ${latestBulkRun.success_count || 0} · 失败 ${latestBulkRun.failed_count || 0}，可仅重试失败项。`}
+            </small>
+          </div>
+          {activeBulkRun ? (
+            <button className="table-edit" disabled={busy} onClick={cancelBulkRun}>取消后续批次</button>
+          ) : (
+            <button className="table-edit" disabled={busy || !latestBulkRun?.failed_count} onClick={retryFailedRun}>仅重试失败项</button>
+          )}
+        </section>
+      )}
       <section className="keyword-filter-toolbar">
         <label>
           <Search size={16} />
@@ -631,6 +703,15 @@ export default function KeywordWorkbench({
           <option value="confidence">按置信度</option>
           <option value="keyword">按关键词</option>
         </select>
+        <select aria-label="关键词快速选择" defaultValue="" onChange={(event) => { applyQuickSelection(event.target.value); event.target.value = ""; }}>
+          <option value="" disabled>快速选择</option>
+          <option value="page">选择当前页</option>
+          <option value="filtered">选择当前筛选结果</option>
+          <option value="unclassified">选择全部未分类</option>
+          <option value="pending">选择待审核</option>
+          <option value="low">选择低置信度</option>
+          <option value="clear">清除选择</option>
+        </select>
         <button
           className="secondary keyword-clear-filter"
           onClick={() => {
@@ -654,6 +735,13 @@ export default function KeywordWorkbench({
           >
             <Bot size={16} />
             分析所选
+          </button>
+          <button
+            className="secondary"
+            disabled={busy || Boolean(activeBulkRun) || !unclassifiedRows.length}
+            onClick={startAllUnclassified}
+          >
+            分析全部未分类（{unclassifiedRows.length}）
           </button>
           <button className="secondary" disabled={busy} onClick={bulkAccept}>
             接受待审核
@@ -741,13 +829,12 @@ export default function KeywordWorkbench({
             分析当前筛选结果
           </button>
           <button
-            className="secondary"
-            disabled={!metrics.unclassified}
-            onClick={() =>
-              setAnalyzeRows(rows.filter((row) => !row.classification))
-            }
+            className="primary"
+            disabled={busy || Boolean(activeBulkRun) || !unclassifiedRows.length}
+            onClick={startAllUnclassified}
           >
-            分析全部未分类
+            <Bot size={16} />
+            分析全部未分类（{unclassifiedRows.length}）
           </button>
           <button
             className="secondary"
@@ -795,12 +882,12 @@ export default function KeywordWorkbench({
               <th className="keyword-sticky-keyword">英文关键词</th>
               <th className="keyword-sticky-translation">中文释义</th>
               <th><HeaderHint label="月搜索量" onShow={showHeaderHint("月搜索量", fieldHints.searchVolume)} onHide={() => setActiveHeaderHint(null)} /></th>
-              <th>搜索购买率</th>
-              <th>市场机会分</th>
-              <th>竞品验证</th>
-              <th>自然 / 广告排名</th>
-              {viewMode === "complete" && <><th>PPC</th><th>需供比</th></>}
-              <th>最终优先级</th>
+              <th><HeaderHint label="搜索购买率" onShow={showHeaderHint("搜索购买率", fieldHints.purchaseRate)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="市场机会分" onShow={showHeaderHint("市场机会分", fieldHints.marketOpportunity)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="竞品验证" onShow={showHeaderHint("竞品验证", fieldHints.competitorValidation)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="自然 / 广告排名" onShow={showHeaderHint("自然 / 广告排名", fieldHints.ranks)} onHide={() => setActiveHeaderHint(null)} /></th>
+              {viewMode === "complete" && <><th><HeaderHint label="PPC" onShow={showHeaderHint("PPC", fieldHints.ppc)} onHide={() => setActiveHeaderHint(null)} /></th><th><HeaderHint label="需供比" onShow={showHeaderHint("需供比", fieldHints.demandSupply)} onHide={() => setActiveHeaderHint(null)} /></th></>}
+              <th><HeaderHint label="最终优先级" onShow={showHeaderHint("最终优先级", fieldHints.finalPriority)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="AI 主分类" onShow={showHeaderHint("AI 主分类", fieldHints.primaryCategory)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="R / I" onShow={showHeaderHint("R / I", fieldHints.relevanceIntent)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="适配 / 角色" onShow={showHeaderHint("适配 / 角色", fitRoleHint)} onHide={() => setActiveHeaderHint(null)} /></th>
@@ -930,7 +1017,7 @@ export default function KeywordWorkbench({
       {contextOpen && (
         <KeywordContextPanel
           productId={product.id}
-          context={workbench.context}
+          context={keywordContext}
           notify={notify}
           onClose={() => setContextOpen(false)}
           onSaved={() => afterMutation()}
