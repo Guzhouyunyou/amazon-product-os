@@ -7,6 +7,7 @@ import { getKeywordClassifierConfig, publicClassifierConfig, ClassifierConfigura
 import { DuplicateSellerSpriteImportError, importSellerSpriteWorkbook, previewSellerSpriteImport } from "./seller-sprite-import-service.mjs";
 import { SELLER_SPRITE_FILE_LIMIT_BYTES } from "./seller-sprite-parser.mjs";
 import { buildAiMarketSummary, buildKeywordScoreSnapshot, recalculateKeywordScores } from "./keyword-scoring-service.mjs";
+import { DECISION_BATCH_SIZE, DECISION_PROMPT_VERSION, buildExplanationTargets, decisionBatchSize, explanationInput, explainWithProvider, validateExplanation } from "./decision-explanation-service.mjs";
 import {
   AD_ROLES, NEGATIVE_LEVELS, PRIMARY_CATEGORIES, PRODUCT_FITS, SUBCATEGORIES,
   aggregateAdMetrics, calculateResearchPriorityScore, calculateVolumeTiers, contextIsComplete,
@@ -180,7 +181,59 @@ function publicTaskBatch(row) {
 export function installKeywordRoutes({ app, db, classifier: suppliedClassifier } = {}) {
   let classifier = suppliedClassifier || createKeywordClassifier({ config: getKeywordClassifierConfig() });
   const activeBulkTasks = new Map();
+  const activeExplanationTasks = new Map();
   const classifierPublicConfig = () => publicClassifierConfig(classifier.config);
+
+  const decisionRows = (product) => {
+    const context = publicContextOrDefault(db, product.id);
+    const { keywords } = productKeywordsWithDerivedTiers(db, product.id);
+    const classifications = currentClassificationsForKeywords(db, keywords.map((item) => item.id));
+    const scoring = buildKeywordScoreSnapshot(db, product.id);
+    return { context, rows: keywords.map((keyword) => {
+      const scoreRow = scoring.byKeyword.get(keyword.id);
+      return { ...keyword, classification: toPublicClassification(classifications.get(keyword.id)), semantic_priority_score: scoreRow.semantic_priority_score, market_opportunity_score: scoreRow.market_opportunity_score, competitor_validation_score: scoreRow.competitor_validation_score, final_research_priority_score: scoreRow.final_research_priority_score, research_priority_score: keyword.research_priority_score, market: scoreRow.market, competitors: scoreRow.competitors };
+    }) };
+  };
+  const publicExplanation = (row, context) => {
+    if (!row) return null;
+    const { input_snapshot_json, ...publicRow } = row;
+    const target = { ...row.__target, id: row.keyword_id, analysis_type: row.analysis_type };
+    const current = target.keyword ? explanationInput(target, context, DECISION_PROMPT_VERSION).inputHash : row.input_hash;
+    return { ...publicRow, is_stale: row.prompt_version !== DECISION_PROMPT_VERSION || current !== row.input_hash };
+  };
+  const runExplanation = async (runId) => {
+    const run = db.prepare("SELECT * FROM keyword_explanation_runs WHERE id = ?").get(runId);
+    if (!run || !["pending", "running"].includes(run.status)) return;
+    const product = db.prepare("SELECT * FROM products WHERE id = ?").get(run.product_id); if (!product) return;
+    db.prepare("UPDATE keyword_explanation_runs SET status = 'running', started_at = COALESCE(NULLIF(started_at, ''), CURRENT_TIMESTAMP) WHERE id = ?").run(runId);
+    const batches = db.prepare("SELECT * FROM keyword_explanation_run_batches WHERE run_id = ? AND status = 'pending' ORDER BY batch_index").all(runId);
+    for (const batch of batches) {
+      db.prepare("UPDATE keyword_explanation_runs SET current_batch = ? WHERE id = ?").run(batch.batch_index, runId);
+      db.prepare("UPDATE keyword_explanation_run_batches SET status = 'running', started_at = CURRENT_TIMESTAMP WHERE id = ?").run(batch.id);
+      const { context, rows } = decisionRows(product); const ids = parseStringArray(batch.keyword_ids_json).map(Number); const source = new Map(rows.map((row) => [row.id, row]));
+      const targets = ids.map((id) => { const meta = JSON.parse(batch.target_types_json || "{}")[id]; const row = source.get(id); return row && meta ? { ...row, analysis_type: meta } : null; }).filter(Boolean).map((row) => ({ ...row, input: explanationInput(row, context, run.prompt_version) }));
+      let result; let failed = []; let requestCount = 0;
+      try {
+        for (let attempt = 0; ; attempt += 1) { try { result = await explainWithProvider({ config: { ...classifier.config, promptVersion: run.prompt_version }, targets }); requestCount = attempt + 1; break; } catch (error) { if (error?.status === 401 || error?.code === "classifier_not_configured" || attempt >= Math.min(2, Number(classifier.config.maxRetries || 0))) throw error; } }
+        const byId = new Map((result.items || []).map((item) => [Number(item.keyword_id), item]));
+        const saved = []; const validationMessages = [];
+        transaction(db, () => {
+          const supersede = db.prepare("UPDATE keyword_decision_explanations SET status = 'superseded', updated_at = CURRENT_TIMESTAMP WHERE keyword_id = ? AND analysis_type = ? AND status = 'current'");
+          const insert = db.prepare(`INSERT INTO keyword_decision_explanations (product_id, keyword_id, analysis_type, summary, semantic_reason, market_reason, competitor_reason, risk_note, mismatch_type, actual_search_intent, negative_match_recommendation, false_negative_risk, recommended_usage, recommended_action, confidence, model, provider, prompt_version, input_hash, input_snapshot_json, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'current')`);
+          for (const target of targets) { try { const item = validateExplanation(byId.get(target.id), target); supersede.run(target.id, target.analysis_type); insert.run(product.id, target.id, item.analysisType, item.summary, item.semanticReason, item.marketReason, item.competitorReason, item.riskNote, item.mismatchType, item.actualSearchIntent, item.negativeMatchRecommendation, item.falseNegativeRisk, item.recommendedUsage, item.recommendedAction, item.confidence, classifier.config.model, classifier.config.provider, run.prompt_version, target.input.inputHash, JSON.stringify(target.input.payload)); saved.push(target.id); } catch (error) { failed.push(target.id); validationMessages.push(error?.message || "模型输出校验失败。"); } }
+        });
+        db.prepare("UPDATE keyword_explanation_run_batches SET status = ?, processed_count = ?, success_count = ?, failed_count = ?, request_count = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, request_ids_json = ?, failed_keyword_ids_json = ?, error_message = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?").run(failed.length ? (saved.length ? "partial_failed" : "failed") : "completed", targets.length, saved.length, failed.length, requestCount, result.usage?.inputTokens || 0, result.usage?.outputTokens || 0, result.usage?.totalTokens || 0, JSON.stringify(result.requestId ? [result.requestId] : []), JSON.stringify(failed), [...new Set(validationMessages)].join("；").slice(0,1000), batch.id);
+      } catch (error) {
+        failed = targets.map((item) => item.id);
+        db.prepare("UPDATE keyword_explanation_run_batches SET status = 'failed', processed_count = ?, failed_count = ?, request_count = ?, failed_keyword_ids_json = ?, error_message = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?").run(targets.length, failed.length, requestCount, JSON.stringify(failed), String(error?.message || "解释请求失败。").slice(0,1000), batch.id);
+      }
+      const totals = db.prepare(`SELECT COUNT(*) total_batches, SUM(CASE WHEN status NOT IN ('pending','running') THEN 1 ELSE 0 END) completed_batches, SUM(processed_count) processed_count, SUM(success_count) success_count, SUM(failed_count) failed_count, SUM(request_count) request_count, SUM(input_tokens) input_tokens, SUM(output_tokens) output_tokens, SUM(total_tokens) total_tokens FROM keyword_explanation_run_batches WHERE run_id = ?`).get(runId);
+      const complete = Number(totals.completed_batches) === Number(totals.total_batches); const status = complete ? (Number(totals.failed_count) ? (Number(totals.success_count) ? "partial_failed" : "failed") : "completed") : "running";
+      const errors = db.prepare("SELECT error_message FROM keyword_explanation_run_batches WHERE run_id = ? AND error_message <> ''").all(runId).map((item) => item.error_message);
+      db.prepare("UPDATE keyword_explanation_runs SET status=?, processed_count=?, success_count=?, failed_count=?, total_batches=?, completed_batches=?, request_count=?, input_tokens=?, output_tokens=?, total_tokens=?, error_message=?, completed_at=CASE WHEN ? IN ('completed','partial_failed','failed') THEN CURRENT_TIMESTAMP ELSE '' END WHERE id=?").run(status, totals.processed_count || 0, totals.success_count || 0, totals.failed_count || 0, totals.total_batches || 0, totals.completed_batches || 0, totals.request_count || 0, totals.input_tokens || 0, totals.output_tokens || 0, totals.total_tokens || 0, [...new Set(errors)].join("；").slice(0,1000), status, runId);
+    }
+  };
+  const scheduleExplanation = (runId) => { if (activeExplanationTasks.has(runId)) return; const task = Promise.resolve().then(() => runExplanation(runId)).finally(() => activeExplanationTasks.delete(runId)); activeExplanationTasks.set(runId, task); };
 
   const summarizeBulkRun = (runId) => {
     const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ?").get(runId);
@@ -426,6 +479,57 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     res.json({ batch, rows });
   });
 
+  const startExplanationRun = (product, { scope = "priority_and_negative", selectedIds = [], force = false } = {}) => {
+    const active = db.prepare("SELECT id FROM keyword_explanation_runs WHERE product_id = ? AND status IN ('pending','running') ORDER BY id DESC LIMIT 1").get(product.id);
+    if (active) return { error: "当前产品已有二次解释任务正在运行。", status: 409, runId: active.id };
+    const { context, rows } = decisionRows(product); const picked = buildExplanationTargets(rows, scope, selectedIds);
+    const current = new Map(db.prepare("SELECT keyword_id, analysis_type, input_hash FROM keyword_decision_explanations WHERE product_id = ? AND status = 'current'").all(product.id).map((item) => [`${item.keyword_id}:${item.analysis_type}`, item.input_hash]));
+    const targets = picked.targets.map((target) => ({ ...target, input: explanationInput(target, context, DECISION_PROMPT_VERSION) })).filter((target) => force || current.get(`${target.id}:${target.analysis_type}`) !== target.input.inputHash);
+    if (!targets.length) return { cached: true };
+    const batchSize = decisionBatchSize(classifier.config); const groups = []; for (let i = 0; i < targets.length; i += batchSize) groups.push(targets.slice(i, i + batchSize));
+    const runId = transaction(db, () => { const created = db.prepare("INSERT INTO keyword_explanation_runs (product_id, status, total_count, total_batches, priority_count, negative_count, conflict_count, provider, model, prompt_version) VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)").run(product.id, targets.length, groups.length, picked.priorityCount, picked.negativeCount, picked.conflictCount, classifier.config.provider, classifier.config.model, DECISION_PROMPT_VERSION); const id = Number(created.lastInsertRowid); const insert = db.prepare("INSERT INTO keyword_explanation_run_batches (run_id, batch_index, keyword_ids_json, target_types_json, total_count) VALUES (?, ?, ?, ?, ?)"); groups.forEach((group, index) => insert.run(id, index + 1, JSON.stringify(group.map((item) => item.id)), JSON.stringify(Object.fromEntries(group.map((item) => [item.id, item.analysis_type]))), group.length)); return id; });
+    scheduleExplanation(runId); return { runId, run: db.prepare("SELECT * FROM keyword_explanation_runs WHERE id = ?").get(runId), batchSize };
+  };
+
+  app.get("/api/products/:productId/keywords/explanation-preview", (req, res) => {
+    const product = productOr404(db, req.params.productId, res); if (!product) return;
+    const scope = ["priority_and_negative", "priority_only", "negative_only", "selected"].includes(req.query.scope) ? req.query.scope : "priority_and_negative";
+    const selectedIds = String(req.query.keywordIds || "").split(",").map(numericId).filter(Boolean);
+    const { context, rows } = decisionRows(product); const picked = buildExplanationTargets(rows, scope, selectedIds);
+    let cached = 0; const targets = picked.targets.map((target) => ({ ...target, input: explanationInput(target, context, DECISION_PROMPT_VERSION) }));
+    const current = db.prepare("SELECT keyword_id, analysis_type, input_hash FROM keyword_decision_explanations WHERE product_id = ? AND status = 'current'").all(product.id);
+    const hashes = new Map(current.map((item) => [`${item.keyword_id}:${item.analysis_type}`, item.input_hash]));
+    targets.forEach((item) => { if (hashes.get(`${item.id}:${item.analysis_type}`) === item.input.inputHash) cached += 1; });
+    const batchSize = decisionBatchSize(classifier.config);
+    res.json({ total_keywords: rows.length, priority_threshold_percent: 20, priority_count: picked.priorityCount, negative_count: picked.negativeCount, conflict_count: picked.conflictCount, cached_count: cached, needs_generation_count: targets.length - cached, estimated_batches: Math.ceil(Math.max(0, targets.length - cached) / batchSize), batch_size: batchSize, targets: targets.map((item) => ({ keyword_id: item.id, keyword: item.keyword, analysis_type: item.analysis_type, cached: hashes.get(`${item.id}:${item.analysis_type}`) === item.input.inputHash })) });
+  });
+
+  app.post("/api/products/:productId/keywords/generate-explanations", (req, res) => {
+    const product = productOr404(db, req.params.productId, res); if (!product) return;
+    const scope = ["priority_and_negative", "priority_only", "negative_only", "selected"].includes(req.body?.scope) ? req.body.scope : "priority_and_negative";
+    const selectedIds = Array.isArray(req.body?.keywordIds) ? req.body.keywordIds.map(numericId).filter(Boolean) : [];
+    const result = startExplanationRun(product, { scope, selectedIds, force: req.body?.force === true });
+    if (result.error) return res.status(result.status).json(result); res.status(result.cached ? 200 : 202).json(result.cached ? { ...result, message: "所有目标词均已有有效解释。" } : result);
+  });
+
+  app.get("/api/products/:productId/keywords/explanation-runs/:runId", (req, res) => {
+    const product = productOr404(db, req.params.productId, res); if (!product) return;
+    const run = db.prepare("SELECT * FROM keyword_explanation_runs WHERE id = ? AND product_id = ?").get(numericId(req.params.runId), product.id); if (!run) return res.status(404).json({ error: "未找到二次解释任务。" });
+    const batches = db.prepare("SELECT * FROM keyword_explanation_run_batches WHERE run_id = ? ORDER BY batch_index").all(run.id).map((item) => ({ ...item, keyword_ids: parseStringArray(item.keyword_ids_json), failed_keyword_ids: parseStringArray(item.failed_keyword_ids_json) })); res.json({ run, batches });
+  });
+
+  app.post("/api/products/:productId/keywords/explanation-runs/:runId/retry-failed", (req, res) => {
+    const product = productOr404(db, req.params.productId, res); if (!product) return;
+    const source = db.prepare("SELECT * FROM keyword_explanation_runs WHERE id = ? AND product_id = ?").get(numericId(req.params.runId), product.id);
+    if (!source || !["partial_failed", "failed"].includes(source.status)) return res.status(400).json({ error: "仅失败任务可重试。" });
+    const failedIds = [...new Set(db.prepare("SELECT failed_keyword_ids_json FROM keyword_explanation_run_batches WHERE run_id = ?").all(source.id).flatMap((item) => parseStringArray(item.failed_keyword_ids_json).map(Number)))];
+    const result = startExplanationRun(product, { scope: "selected", selectedIds: failedIds, force: true }); if (result.error) return res.status(result.status).json(result); res.status(result.cached ? 200 : 202).json(result);
+  });
+
+  app.post("/api/products/:productId/keywords/:keywordId/regenerate-explanation", (req, res) => {
+    const result = startExplanationRun(product, { scope: "selected", selectedIds: [numericId(req.params.keywordId)].filter(Boolean), force: true }); if (result.error) return res.status(result.status).json(result); res.status(result.cached ? 200 : 202).json(result);
+  });
+
   app.get("/api/products/:productId/keyword-workbench", (req, res) => {
     const product = productOr404(db, req.params.productId, res);
     if (!product) return;
@@ -447,6 +551,16 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
         competitors: scoreRow.competitors,
       };
     });
+    const decisionTargets = new Map(buildExplanationTargets(rows).targets.map((item) => [item.id, item]));
+    const decisionRows = db.prepare("SELECT * FROM keyword_decision_explanations WHERE product_id = ? AND status = 'current'").all(product.id);
+    const explanationByKey = new Map(decisionRows.map((item) => [`${item.keyword_id}:${item.analysis_type}`, item]));
+    rows.forEach((row) => {
+      const target = decisionTargets.get(row.id);
+      if (!target) return;
+      const explanation = explanationByKey.get(`${row.id}:${target.analysis_type}`);
+      row.decision_explanation = explanation ? { ...explanation, input_snapshot_json: undefined, is_stale: explanation.prompt_version !== DECISION_PROMPT_VERSION || explanation.input_hash !== explanationInput(target, context, DECISION_PROMPT_VERSION).inputHash } : null;
+      row.decision_explanation_type = target.analysis_type;
+    });
     const stats = {
       total: rows.length,
       unclassified: rows.filter((item) => !item.classification).length,
@@ -458,7 +572,9 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     const recentRuns = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? ORDER BY id DESC LIMIT 20").all(product.id).map(toPublicRun);
     const activeClassificationRun = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? AND task_type = 'bulk_unclassified' AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1").get(product.id);
     const latestBulkClassificationRun = db.prepare("SELECT * FROM keyword_classification_runs WHERE product_id = ? AND task_type = 'bulk_unclassified' ORDER BY id DESC LIMIT 1").get(product.id);
-    res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, activeClassificationRun: toPublicRun(activeClassificationRun), latestBulkClassificationRun: toPublicRun(latestBulkClassificationRun), classifier: classifierPublicConfig(), adAggregation: { available: true, source: "ad_search_terms" } });
+    const activeExplanationRun = db.prepare("SELECT * FROM keyword_explanation_runs WHERE product_id = ? AND status IN ('pending','running') ORDER BY id DESC LIMIT 1").get(product.id);
+    const latestExplanationRun = db.prepare("SELECT * FROM keyword_explanation_runs WHERE product_id = ? ORDER BY id DESC LIMIT 1").get(product.id);
+    res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, activeClassificationRun: toPublicRun(activeClassificationRun), latestBulkClassificationRun: toPublicRun(latestBulkClassificationRun), activeExplanationRun, latestExplanationRun, classifier: classifierPublicConfig(), adAggregation: { available: true, source: "ad_search_terms" } });
   });
 
   app.post("/api/products/:productId/keywords/recalculate-scores", (req, res) => {

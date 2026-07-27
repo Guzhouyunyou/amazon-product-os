@@ -29,6 +29,8 @@ import KeywordReviewDrawer from "./KeywordReviewDrawer";
 import KeywordRunHistory from "./KeywordRunHistory";
 import SellerSpriteImportModal from "./SellerSpriteImportModal";
 import KeywordImportHistory from "./KeywordImportHistory";
+import DecisionExplanationDialog from "./DecisionExplanationDialog";
+import KeywordDecisionExplanationBadge from "./KeywordDecisionExplanationBadge";
 
 const initialFilters = {
   query: "",
@@ -53,6 +55,7 @@ const initialFilters = {
   adRank: "",
   freshness: "",
   priority: "",
+  explanation: "",
 };
 const fitRoleHint = `适配度
 完全适配：关键词直接描述本产品。
@@ -85,6 +88,7 @@ const fieldHints = {
   relevanceIntent: "R 为相关性（0–5）：与当前产品的语义贴合度；I 为购买意图（1–5）：搜索者的购买明确程度。",
   negative: "AI 对该词的否定投放建议：无、观察、候选或强否定。它只提供建议，不会自动改变广告状态。",
   confidence: "模型对本次分类判断的可信程度（0%–100%），不是关键词质量、搜索量或销量预测。",
+  explanation: "二次 AI 解释只面向程序选出的前 20% 重点词、否定候选与冲突词。它不会重新分类、重算评分，也不会自动创建否定词或修改广告、Listing。",
 };
 function HeaderHint({ label, onShow, onHide }) {
   return (
@@ -135,6 +139,7 @@ export default function KeywordWorkbench({
   const [analyzeRows, setAnalyzeRows] = useState(null);
   const [reviewRow, setReviewRow] = useState(null);
   const [deleteRow, setDeleteRow] = useState(null);
+  const [explanationOpen, setExplanationOpen] = useState(false);
   const [lastRefresh, setLastRefresh] = useState(null);
   const [activeHeaderHint, setActiveHeaderHint] = useState(null);
   const [batchValue, setBatchValue] = useState({
@@ -200,11 +205,17 @@ export default function KeywordWorkbench({
     return () => controller.abort();
   }, [load]);
   useEffect(() => {
-    const active = workbench?.activeClassificationRun;
+    const active = workbench?.activeClassificationRun || workbench?.activeExplanationRun;
     if (!active || !["pending", "running"].includes(active.status)) return undefined;
     const timer = setInterval(() => load(), 900);
     return () => clearInterval(timer);
-  }, [workbench?.activeClassificationRun?.id, workbench?.activeClassificationRun?.status, load]);
+  }, [
+    workbench?.activeClassificationRun?.id,
+    workbench?.activeClassificationRun?.status,
+    workbench?.activeExplanationRun?.id,
+    workbench?.activeExplanationRun?.status,
+    load,
+  ]);
   const rows = workbench?.keywords || [];
   const keywordContext = workbench?.context || {};
   const metrics = useMemo(
@@ -274,6 +285,7 @@ export default function KeywordWorkbench({
             (!filters.organicRank || (filters.organicRank === "ranked" ? Number(row.primaryCompetitor?.asin_organic_rank) > 0 : row.primaryCompetitor?.asin_organic_rank_status === filters.organicRank)) &&
             (!filters.adRank || (filters.adRank === "ranked" ? Number(row.primaryCompetitor?.asin_ad_rank) > 0 : row.primaryCompetitor?.asin_ad_rank_status === filters.adRank)) &&
             (!filters.priority || (filters.priority === "high" ? Number(row.final_research_priority_score ?? row.research_priority_score) >= 70 : filters.priority === "middle" ? Number(row.final_research_priority_score ?? row.research_priority_score) >= 40 && Number(row.final_research_priority_score ?? row.research_priority_score) < 70 : Number(row.final_research_priority_score ?? row.research_priority_score) < 40)) &&
+            (!filters.explanation || (filters.explanation === "priority" ? row.decision_explanation_type === "priority" : filters.explanation === "negative" ? row.decision_explanation_type === "negative" : filters.explanation === "conflict_review" ? row.decision_explanation_type === "conflict_review" : filters.explanation === "has" ? Boolean(row.decision_explanation) : filters.explanation === "missing" ? row.decision_explanation_type && !row.decision_explanation : filters.explanation === "stale" ? Boolean(row.decision_explanation?.is_stale) : Number(row.decision_explanation?.confidence || 1) < .75)) &&
             (!filters.freshness || (row.market?.period_end && Math.floor((Date.now() - new Date(row.market.period_end).getTime()) / 86400000) <= Number(filters.freshness)))
           );
         })
@@ -303,6 +315,18 @@ export default function KeywordWorkbench({
   const unclassifiedRows = rows.filter((row) => !row.classification);
   const activeBulkRun = workbench?.activeClassificationRun;
   const latestBulkRun = workbench?.latestBulkClassificationRun;
+  const activeExplanationRun = workbench?.activeExplanationRun;
+  const retryExplanationRun = async () => {
+    const run = workbench?.latestExplanationRun;
+    if (!run?.id) return;
+    setBusy(true);
+    try {
+      await requestJson(`/api/products/${product.id}/keywords/explanation-runs/${run.id}/retry-failed`, { method: "POST", body: {} });
+      notify("已开始仅重试失败的二次解释。");
+      await load();
+    } catch (requestError) { notify(requestError.message); }
+    finally { setBusy(false); }
+  };
   const applyMetric = (key) => {
     const map = {
       total: {},
@@ -541,6 +565,10 @@ export default function KeywordWorkbench({
             <History size={16} />
             导入历史
           </button>
+          <button className="secondary" onClick={() => setExplanationOpen(true)} disabled={busy || Boolean(activeExplanationRun)}>
+            <Bot size={16} />
+            {activeExplanationRun ? "正在生成解释" : "生成重点词与否定词解释"}
+          </button>
           <select aria-label="关键词市场视图" value={viewMode} onChange={changeViewMode}>
             <option value="compact">简洁视图</option>
             <option value="complete">完整视图</option>
@@ -609,6 +637,7 @@ export default function KeywordWorkbench({
           )}
         </section>
       )}
+      {(activeExplanationRun || ["partial_failed", "failed"].includes(workbench?.latestExplanationRun?.status)) && <section className="keyword-context-summary"><div><b>{activeExplanationRun ? "二次解释正在生成" : "二次解释存在失败项"}</b><small>{activeExplanationRun ? `正在生成 ${activeExplanationRun.processed_count || 0} / ${activeExplanationRun.total_count} · 当前批次 ${activeExplanationRun.current_batch || 1} / ${activeExplanationRun.total_batches || 1} · 成功 ${activeExplanationRun.success_count || 0} · 失败 ${activeExplanationRun.failed_count || 0}` : `任务 #${workbench.latestExplanationRun.id} · 成功 ${workbench.latestExplanationRun.success_count || 0} · 失败 ${workbench.latestExplanationRun.failed_count || 0}`}</small></div><button className="table-edit" disabled={busy} onClick={activeExplanationRun ? () => setExplanationOpen(true) : retryExplanationRun}>{activeExplanationRun ? "查看进度" : "仅重试失败项"}</button></section>}
       <section className="keyword-filter-toolbar">
         <label>
           <Search size={16} />
@@ -690,6 +719,7 @@ export default function KeywordWorkbench({
         <select value={filters.priority} onChange={(event) => updateFilter("priority", event.target.value)}>
           <option value="">最终优先级</option><option value="high">高（≥70）</option><option value="middle">中（40–69）</option><option value="low">低（&lt;40）</option>
         </select>
+        <select value={filters.explanation} onChange={(event) => updateFilter("explanation", event.target.value)}><option value="">决策解释</option><option value="priority">重点词</option><option value="negative">否定词</option><option value="conflict_review">冲突待审</option><option value="has">有二次解释</option><option value="missing">无二次解释</option><option value="stale">解释已过期</option><option value="low">低置信度解释</option></select>
         <select value={filters.freshness} onChange={(event) => updateFilter("freshness", event.target.value)}>
           <option value="">数据更新时间</option><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option>
         </select>
@@ -893,6 +923,7 @@ export default function KeywordWorkbench({
               <th><HeaderHint label="适配 / 角色" onShow={showHeaderHint("适配 / 角色", fitRoleHint)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="否定建议" onShow={showHeaderHint("否定建议", fieldHints.negative)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="置信度" onShow={showHeaderHint("置信度", fieldHints.confidence)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="决策解释" onShow={showHeaderHint("决策解释", fieldHints.explanation)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th>审核状态</th>
               <th>广告 / 布局</th>
               <th>操作</th>
@@ -956,6 +987,9 @@ export default function KeywordWorkbench({
                       {badge("negative", c?.ai_negative_level, NEGATIVE_LABELS)}
                     </td>
                     <td>{c ? confidence(c.ai_confidence) : "—"}</td>
+                    <td onClick={(event) => event.stopPropagation()}>
+                      <KeywordDecisionExplanationBadge row={row} onOpenDrawer={() => setReviewRow(row)} />
+                    </td>
                     <td>
                       {c ? (
                         <>
@@ -993,7 +1027,7 @@ export default function KeywordWorkbench({
               })
             ) : (
               <tr>
-                <td colSpan={viewMode === "complete" ? "19" : "17"}>
+                <td colSpan={viewMode === "complete" ? "20" : "18"}>
                   <div className="keyword-empty-state">
                     <Search size={26} />
                     <p>没有符合当前筛选条件的关键词。</p>
@@ -1023,6 +1057,7 @@ export default function KeywordWorkbench({
           onSaved={() => afterMutation()}
         />
       )}{" "}
+      {explanationOpen && <DecisionExplanationDialog productId={product.id} selectedIds={[...selected]} notify={notify} onClose={() => setExplanationOpen(false)} onStarted={() => load()} />} {" "}
       {importOpen && !importSource && (
         <KeywordImportSourceModal onClose={() => setImportOpen(false)} onChoose={setImportSource} />
       )}{" "}

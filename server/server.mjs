@@ -653,6 +653,7 @@ app.delete("/api/records/:resource/:id", (req, res) => {
   if (req.params.resource === "productVariants") db.prepare("DELETE FROM sku_profit_snapshots WHERE variant_id = ?").run(req.params.id);
   if (req.params.resource === "keywords") {
     db.prepare("DELETE FROM keyword_classifications WHERE keyword_id = ?").run(req.params.id);
+    db.prepare("DELETE FROM keyword_decision_explanations WHERE keyword_id = ?").run(req.params.id);
     db.prepare("DELETE FROM keyword_market_snapshots WHERE keyword_id = ?").run(req.params.id);
     db.prepare("DELETE FROM keyword_asin_snapshots WHERE keyword_id = ?").run(req.params.id);
     db.prepare("UPDATE keyword_import_rows SET keyword_id = NULL WHERE keyword_id = ?").run(req.params.id);

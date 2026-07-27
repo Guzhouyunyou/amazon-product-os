@@ -242,6 +242,36 @@ export function runKeywordMigrations(db) {
       ON keyword_asin_snapshots(product_id, source_asin, period_end DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_asin_period_unique
       ON keyword_asin_snapshots(keyword_id, source_asin, source, period_end);
+
+    CREATE TABLE IF NOT EXISTS keyword_decision_explanations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL, keyword_id INTEGER NOT NULL,
+      analysis_type TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '', semantic_reason TEXT NOT NULL DEFAULT '', market_reason TEXT NOT NULL DEFAULT '', competitor_reason TEXT NOT NULL DEFAULT '', risk_note TEXT NOT NULL DEFAULT '',
+      mismatch_type TEXT NOT NULL DEFAULT '', actual_search_intent TEXT NOT NULL DEFAULT '', negative_match_recommendation TEXT NOT NULL DEFAULT '', false_negative_risk TEXT NOT NULL DEFAULT '',
+      recommended_usage TEXT NOT NULL DEFAULT '', recommended_action TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 0,
+      model TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '', prompt_version TEXT NOT NULL DEFAULT '', input_hash TEXT NOT NULL DEFAULT '', input_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'current', generated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(product_id) REFERENCES products(id), FOREIGN KEY(keyword_id) REFERENCES keywords(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keyword_decision_explanations_product ON keyword_decision_explanations(product_id, analysis_type, status);
+    CREATE INDEX IF NOT EXISTS idx_keyword_decision_explanations_keyword ON keyword_decision_explanations(keyword_id, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_decision_explanations_current ON keyword_decision_explanations(keyword_id, analysis_type) WHERE status = 'current';
+
+    CREATE TABLE IF NOT EXISTS keyword_explanation_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', total_count INTEGER NOT NULL DEFAULT 0, processed_count INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0, skipped_count INTEGER NOT NULL DEFAULT 0,
+      total_batches INTEGER NOT NULL DEFAULT 0, completed_batches INTEGER NOT NULL DEFAULT 0, current_batch INTEGER NOT NULL DEFAULT 0,
+      priority_count INTEGER NOT NULL DEFAULT 0, negative_count INTEGER NOT NULL DEFAULT 0, conflict_count INTEGER NOT NULL DEFAULT 0,
+      provider TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', prompt_version TEXT NOT NULL DEFAULT '', request_count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, request_ids_json TEXT NOT NULL DEFAULT '[]', error_message TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '', completed_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(product_id) REFERENCES products(id)
+    );
+    CREATE TABLE IF NOT EXISTS keyword_explanation_run_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, batch_index INTEGER NOT NULL, keyword_ids_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending', total_count INTEGER NOT NULL DEFAULT 0, processed_count INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0, skipped_count INTEGER NOT NULL DEFAULT 0, request_count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, request_ids_json TEXT NOT NULL DEFAULT '[]', failed_keyword_ids_json TEXT NOT NULL DEFAULT '[]', error_message TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '', completed_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(run_id) REFERENCES keyword_explanation_runs(id), UNIQUE(run_id, batch_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keyword_explanation_runs_product ON keyword_explanation_runs(product_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_keyword_explanation_batches_run ON keyword_explanation_run_batches(run_id, batch_index);
   `);
 
   [
@@ -264,6 +294,7 @@ export function runKeywordMigrations(db) {
     ["ai_market_note", "TEXT NOT NULL DEFAULT ''"],
   ].forEach(([column, definition]) => ensureColumn(db, "keyword_classifications", column, definition));
   ensureColumn(db, "keyword_import_batches", "file_key", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "keyword_explanation_run_batches", "target_types_json", "TEXT NOT NULL DEFAULT '{}'");
   db.prepare("UPDATE keyword_import_batches SET file_key = file_sha256 WHERE file_key = ''").run();
   db.exec("DROP INDEX IF EXISTS idx_keyword_import_batches_file; CREATE UNIQUE INDEX IF NOT EXISTS idx_keyword_import_batches_file ON keyword_import_batches(product_id, file_key);");
 
