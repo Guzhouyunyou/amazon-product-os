@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   ChevronDown,
   Download,
   FileUp,
-  FilterX,
   History,
   Plus,
   RefreshCw,
@@ -31,6 +30,8 @@ import SellerSpriteImportModal from "./SellerSpriteImportModal";
 import KeywordImportHistory from "./KeywordImportHistory";
 import DecisionExplanationDialog from "./DecisionExplanationDialog";
 import KeywordDecisionExplanationBadge from "./KeywordDecisionExplanationBadge";
+import KeywordFilterBar from "./KeywordFilterBar";
+import KeywordSummaryCards from "./KeywordSummaryCards";
 
 const initialFilters = {
   query: "",
@@ -149,10 +150,42 @@ export default function KeywordWorkbench({
   });
   const [busy, setBusy] = useState(false);
   const [viewMode, setViewMode] = useState(() => localStorage.getItem("keyword-market-view-mode") || "compact");
-  const notify = onNotice || (() => {});
+  const noticeRef = useRef(onNotice);
+  const pollingRef = useRef(false);
+  const pollingStartedRef = useRef(null);
+  const tableDragRef = useRef(null);
+  const suppressTableClickRef = useRef(false);
+  const [isTableDragging, setIsTableDragging] = useState(false);
+  useEffect(() => { noticeRef.current = onNotice; }, [onNotice]);
+  const notify = useCallback((message) => noticeRef.current?.(message), []);
   const showHeaderHint = (label, hint) => (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
     setActiveHeaderHint({ label, hint, left: rect.left + rect.width / 2, top: rect.top - 8 });
+  };
+  const startTableDrag = (event) => {
+    if (event.button !== 0 || event.target.closest("button, input, select, textarea, a, label")) return;
+    tableDragRef.current = { pointerId: event.pointerId, startX: event.clientX, startScrollLeft: event.currentTarget.scrollLeft, moved: false };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+  const moveTableDrag = (event) => {
+    const drag = tableDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const distance = event.clientX - drag.startX;
+    if (Math.abs(distance) > 3) {
+      drag.moved = true;
+      setIsTableDragging(true);
+      event.currentTarget.scrollLeft = drag.startScrollLeft - distance;
+    }
+  };
+  const endTableDrag = (event) => {
+    const drag = tableDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.moved) {
+      suppressTableClickRef.current = true;
+      window.setTimeout(() => { suppressTableClickRef.current = false; }, 0);
+    }
+    tableDragRef.current = null;
+    setIsTableDragging(false);
   };
   const changeClassifierModel = async (event) => {
     const model = event.target.value;
@@ -206,15 +239,35 @@ export default function KeywordWorkbench({
   }, [load]);
   useEffect(() => {
     const active = workbench?.activeClassificationRun || workbench?.activeExplanationRun;
-    if (!active || !["pending", "running"].includes(active.status)) return undefined;
-    const timer = setInterval(() => load(), 900);
-    return () => clearInterval(timer);
+    if (!active || !["pending", "running"].includes(active.status)) {
+      pollingStartedRef.current = null;
+      return undefined;
+    }
+    if (!pollingStartedRef.current || pollingStartedRef.current.id !== active.id) {
+      pollingStartedRef.current = { id: active.id, startedAt: Date.now() };
+    }
+    let disposed = false;
+    let timer;
+    const schedule = () => { if (!disposed) timer = window.setTimeout(poll, 2000); };
+    const poll = async () => {
+      if (Date.now() - pollingStartedRef.current.startedAt >= 30 * 60 * 1000) {
+        setError("关键词任务已超过 30 分钟未结束，请刷新后查看运行记录。");
+        notify("关键词任务仍未结束，已暂停自动刷新；请检查运行历史。");
+        return;
+      }
+      if (pollingRef.current) return schedule();
+      pollingRef.current = true;
+      try { await load(); } finally { pollingRef.current = false; schedule(); }
+    };
+    schedule();
+    return () => { disposed = true; window.clearTimeout(timer); };
   }, [
     workbench?.activeClassificationRun?.id,
     workbench?.activeClassificationRun?.status,
     workbench?.activeExplanationRun?.id,
     workbench?.activeExplanationRun?.status,
     load,
+    notify,
   ]);
   const rows = workbench?.keywords || [];
   const keywordContext = workbench?.context || {};
@@ -259,7 +312,7 @@ export default function KeywordWorkbench({
               String(c?.ai_purchase_intent_level) === filters.intent) &&
             (!filters.fit || c?.ai_product_fit === filters.fit) &&
             (!filters.role || c?.ai_ad_role === filters.role) &&
-            (!filters.negative || c?.ai_negative_level === filters.negative) &&
+            (!filters.negative || (Array.isArray(filters.negative) ? filters.negative.includes(c?.ai_negative_level) : c?.ai_negative_level === filters.negative)) &&
             (!filters.review || c?.review_status === filters.review) &&
             (!filters.confidence ||
               (filters.confidence === "low"
@@ -336,13 +389,9 @@ export default function KeywordWorkbench({
       modified: { review: "modified" },
       rejected: { review: "rejected" },
       low: { confidence: "low" },
-      negative: { negative: "candidate" },
+      negative: { negative: ["candidate", "strong"] },
     };
     setFilters({ ...initialFilters, ...(map[key] || {}) });
-    setSelected(new Set());
-  };
-  const updateFilter = (key, value) => {
-    setFilters((current) => ({ ...current, [key]: value }));
     setSelected(new Set());
   };
   const toggle = (id) =>
@@ -378,16 +427,12 @@ export default function KeywordWorkbench({
     if (!value || !selectedRows.length) return;
     setBusy(true);
     try {
-      await Promise.all(
-        selectedRows.map((row) =>
-          requestJson(`/api/records/keywords/${row.id}`, {
-            method: "PATCH",
-            body: { ...row, [field]: value },
-          }),
-        ),
-      );
+      const result = await requestJson(`/api/products/${product.id}/keywords/batch`, {
+        method: "PATCH",
+        body: { keywordIds: selectedRows.map((row) => row.id), changes: { [field]: value } },
+      });
       notify(
-        `已更新 ${selectedRows.length} 条关键词的${field === "ad_status" ? "广告状态" : "Listing 布局"}。`,
+        `已更新 ${result.updated || 0} 条关键词的${field === "ad_status" ? "广告状态" : "Listing 布局"}${result.skipped ? `，跳过 ${result.skipped} 条` : ""}。`,
       );
       await afterMutation();
     } catch (requestError) {
@@ -584,27 +629,7 @@ export default function KeywordWorkbench({
           当前产品为卡牌展示架，检测到腰靠类历史词。它们仅标为疑似不匹配数据；可勾选后手动删除，系统不会自动清理。
         </div>
       )}
-      <div className="keyword-summary-grid">
-        {[
-          ["total", "关键词总数"],
-          ["unclassified", "未分析"],
-          ["pending", "待审核"],
-          ["accepted", "已接受"],
-          ["modified", "人工修改"],
-          ["rejected", "已驳回"],
-          ["low", "低置信度"],
-          ["negative", "否定候选"],
-        ].map(([key, label]) => (
-          <button
-            key={key}
-            className="keyword-summary-card"
-            onClick={() => applyMetric(key)}
-          >
-            <span>{label}</span>
-            <b>{metrics[key]}</b>
-          </button>
-        ))}
-      </div>
+      <KeywordSummaryCards metrics={metrics} onSelect={applyMetric}/>
       <section className="keyword-context-summary">
         <div>
           <b>产品关键词分析上下文</b>
@@ -638,124 +663,7 @@ export default function KeywordWorkbench({
         </section>
       )}
       {(activeExplanationRun || ["partial_failed", "failed"].includes(workbench?.latestExplanationRun?.status)) && <section className="keyword-context-summary"><div><b>{activeExplanationRun ? "二次解释正在生成" : "二次解释存在失败项"}</b><small>{activeExplanationRun ? `正在生成 ${activeExplanationRun.processed_count || 0} / ${activeExplanationRun.total_count} · 当前批次 ${activeExplanationRun.current_batch || 1} / ${activeExplanationRun.total_batches || 1} · 成功 ${activeExplanationRun.success_count || 0} · 失败 ${activeExplanationRun.failed_count || 0}` : `任务 #${workbench.latestExplanationRun.id} · 成功 ${workbench.latestExplanationRun.success_count || 0} · 失败 ${workbench.latestExplanationRun.failed_count || 0}`}</small></div><button className="table-edit" disabled={busy} onClick={activeExplanationRun ? () => setExplanationOpen(true) : retryExplanationRun}>{activeExplanationRun ? "查看进度" : "仅重试失败项"}</button></section>}
-      <section className="keyword-filter-toolbar">
-        <label>
-          <Search size={16} />
-          <input
-            value={filters.query}
-            onChange={(event) => updateFilter("query", event.target.value)}
-            placeholder="搜索关键词"
-          />
-        </label>
-        <select
-          value={filters.primary}
-          onChange={(event) => updateFilter("primary", event.target.value)}
-        >
-          <option value="">主分类</option>
-          {selectOptions(PRIMARY_CATEGORY_LABELS)}
-        </select>
-        <select
-          value={filters.review}
-          onChange={(event) => updateFilter("review", event.target.value)}
-        >
-          <option value="">审核状态</option>
-          {selectOptions(REVIEW_LABELS)}
-        </select>
-        <select
-          value={filters.confidence}
-          onChange={(event) => updateFilter("confidence", event.target.value)}
-        >
-          <option value="">AI 置信度</option>
-          <option value="high">高（≥90%）</option>
-          <option value="middle">中（75–89%）</option>
-          <option value="low">低（&lt;75%）</option>
-        </select>
-        <select
-          value={filters.tier}
-          onChange={(event) => updateFilter("tier", event.target.value)}
-        >
-          <option value="">搜索量档位</option>
-          {["S", "A", "B", "C", "D", "unknown"].map((item) => (
-            <option key={item}>{item}</option>
-          ))}
-        </select>
-        <select
-          value={filters.ad}
-          onChange={(event) => updateFilter("ad", event.target.value)}
-        >
-          <option value="">广告状态</option>
-          {[...new Set(rows.map((row) => row.ad_status).filter(Boolean))].map(
-            (item) => (
-              <option key={item}>{item}</option>
-            ),
-          )}
-        </select>
-        <select
-          value={filters.classified}
-          onChange={(event) => updateFilter("classified", event.target.value)}
-        >
-          <option value="">分类状态</option>
-          <option value="yes">已有当前分类</option>
-          <option value="no">未分析</option>
-        </select>
-        <select value={filters.marketData} onChange={(event) => updateFilter("marketData", event.target.value)}>
-          <option value="">市场数据</option><option value="yes">有市场数据</option><option value="no">无市场数据</option>
-        </select>
-        <select value={filters.competitorData} onChange={(event) => updateFilter("competitorData", event.target.value)}>
-          <option value="">竞品数据</option><option value="yes">有竞品数据</option><option value="no">无竞品数据</option>
-        </select>
-        <select value={filters.marketScore} onChange={(event) => updateFilter("marketScore", event.target.value)}>
-          <option value="">市场机会分</option><option value="available">可计算</option><option value="missing">缺失 / 不足</option>
-        </select>
-        <select value={filters.purchaseRate} onChange={(event) => updateFilter("purchaseRate", event.target.value)}>
-          <option value="">搜索购买率</option><option value="has">有购买率</option><option value="missing">缺失购买率</option>
-        </select>
-        <select value={filters.organicRank} onChange={(event) => updateFilter("organicRank", event.target.value)}>
-          <option value="">自然排名</option><option value="ranked">已排名</option><option value="not_ranked_top_3_pages">前 3 页无排名</option><option value="missing">缺失</option>
-        </select>
-        <select value={filters.adRank} onChange={(event) => updateFilter("adRank", event.target.value)}>
-          <option value="">广告排名</option><option value="ranked">已排名</option><option value="not_ranked_top_3_pages">前 3 页无排名</option><option value="missing">缺失</option>
-        </select>
-        <select value={filters.priority} onChange={(event) => updateFilter("priority", event.target.value)}>
-          <option value="">最终优先级</option><option value="high">高（≥70）</option><option value="middle">中（40–69）</option><option value="low">低（&lt;40）</option>
-        </select>
-        <select value={filters.explanation} onChange={(event) => updateFilter("explanation", event.target.value)}><option value="">决策解释</option><option value="priority">重点词</option><option value="negative">否定词</option><option value="conflict_review">冲突待审</option><option value="has">有二次解释</option><option value="missing">无二次解释</option><option value="stale">解释已过期</option><option value="low">低置信度解释</option></select>
-        <select value={filters.freshness} onChange={(event) => updateFilter("freshness", event.target.value)}>
-          <option value="">数据更新时间</option><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option>
-        </select>
-        <select value={sort} onChange={(event) => setSort(event.target.value)}>
-          <option value="priority">按研究优先级</option>
-          <option value="volume">按搜索量</option>
-          <option value="purchase_rate">按搜索购买率</option>
-          <option value="market">按市场机会分</option>
-          <option value="organic_rank">按自然排名</option>
-          <option value="ad_rank">按广告排名</option>
-          <option value="confidence">按置信度</option>
-          <option value="keyword">按关键词</option>
-        </select>
-        <select aria-label="关键词快速选择" defaultValue="" onChange={(event) => { applyQuickSelection(event.target.value); event.target.value = ""; }}>
-          <option value="" disabled>快速选择</option>
-          <option value="page">选择当前页</option>
-          <option value="filtered">选择当前筛选结果</option>
-          <option value="unclassified">选择全部未分类</option>
-          <option value="pending">选择待审核</option>
-          <option value="low">选择低置信度</option>
-          <option value="clear">清除选择</option>
-        </select>
-        <button
-          className="secondary keyword-clear-filter"
-          onClick={() => {
-            setFilters(initialFilters);
-            setSelected(new Set());
-          }}
-        >
-          <FilterX size={15} />
-          清空
-        </button>
-        <span>
-          {filtered.length} / {rows.length} 条
-        </span>
-      </section>
+      <KeywordFilterBar filters={filters} sort={sort} rows={rows} total={rows.length} filteredCount={filtered.length} initialFilters={initialFilters} onChange={(next) => { setFilters(next); setSelected(new Set()); }} onSortChange={setSort} onQuickSelection={applyQuickSelection} onClear={() => { setFilters(initialFilters); setSelected(new Set()); }} />
       {selectedRows.length ? (
         <section className="keyword-bulk-actions">
           <b>已选择 {selectedRows.length} 条</b>
@@ -895,8 +803,24 @@ export default function KeywordWorkbench({
           </button>
         </section>
       )}
-      <div className="keyword-table-shell">
-        <table className="keyword-analysis-table">
+      <div
+        className={`keyword-table-shell ${isTableDragging ? "is-dragging" : ""}`}
+        title="按住表格空白处左右拖动，可快速查看冻结列右侧字段"
+        onPointerDown={startTableDrag}
+        onPointerMove={moveTableDrag}
+        onPointerUp={endTableDrag}
+        onPointerCancel={endTableDrag}
+        onClickCapture={(event) => {
+          if (suppressTableClickRef.current) { event.preventDefault(); event.stopPropagation(); }
+        }}
+      >
+        <table className={`keyword-analysis-table ${viewMode === "complete" ? "is-complete" : "is-compact"}`}>
+          <colgroup>
+            <col className="keyword-col-select" /><col className="keyword-col-keyword" /><col className="keyword-col-translation" />
+            <col className="keyword-col-metric" /><col className="keyword-col-metric" /><col className="keyword-col-metric" /><col className="keyword-col-competitor" /><col className="keyword-col-rank" />
+            {viewMode === "complete" && <><col className="keyword-col-small" /><col className="keyword-col-small" /></>}
+            <col className="keyword-col-priority" /><col className="keyword-col-category" /><col className="keyword-col-small" /><col className="keyword-col-fit" /><col className="keyword-col-category" /><col className="keyword-col-small" /><col className="keyword-col-explanation" /><col className="keyword-col-category" /><col className="keyword-col-fit" /><col className="keyword-col-action" />
+          </colgroup>
           <thead>
             <tr>
               <th>

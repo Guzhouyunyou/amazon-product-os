@@ -28,7 +28,7 @@ function Overview({ overview, onTab }) {
 }
 
 export default function ProductWorkspace({
-  overview, tab, setTab, products, members, onBack, onEditProduct, onRollbackHistory,
+  overview, tab, setTab, products, members, currentMember, onBack, onEditProduct, onRollbackHistory,
   onEditGate, onCompleteGate, onResetGate, onTransition, onRollbackStage,
   onCreateSelection, onEditSelection, onCreateListing, onEditListing,
   onCreateTask, onCreateDecision, onEditTask, onEditDecision, onCreateKeyword,
@@ -59,7 +59,7 @@ export default function ProductWorkspace({
       {tab === "关键词" && <KeywordWorkbench product={product} onCreate={onCreateKeyword} onNotice={notify} onRefreshBootstrap={onRefresh}/>}
       {tab === "Listing 分析" && <ListingAnalysisPanel product={product} onCreate={onCreateListing} onEdit={onEditListing} notify={notify}/>}
       {tab === "经营分析" && <OperationsAnalysisPanel product={product} notify={notify}/>}
-      {tab === "任务与决策" && <TaskReviewCenter tasks={overview.taskSummary.tasks} decisions={overview.decisions} products={products} members={members} productId={product.id} onCreateTask={onCreateTask} onCreateDecision={onCreateDecision} onEditTask={onEditTask} onEditDecision={onEditDecision}/>}
+      {tab === "任务与决策" && <TaskReviewCenter tasks={overview.taskSummary.tasks} decisions={overview.decisions} products={products} members={members} currentMember={currentMember} productId={product.id} onCreateTask={onCreateTask} onCreateDecision={onCreateDecision} onEditTask={onEditTask} onEditDecision={onEditDecision}/>}
     </>
   );
 }

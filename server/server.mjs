@@ -186,7 +186,7 @@ db.exec(`
   ["tasks", "updated_at", "TEXT NOT NULL DEFAULT ''"], ["decisions", "decision_type", "TEXT DEFAULT '经营'"],
   ["decisions", "background", "TEXT DEFAULT ''"], ["decisions", "evidence", "TEXT DEFAULT ''"], ["decisions", "conclusion", "TEXT DEFAULT ''"],
   ["decisions", "effective_date", "TEXT DEFAULT ''"], ["decisions", "review_date", "TEXT DEFAULT ''"], ["decisions", "review_result", "TEXT DEFAULT ''"],
-  ["product_stage_gates", "task_detail", "TEXT DEFAULT ''"], ["product_stage_gates", "due_days", "INTEGER DEFAULT 3"], ["product_stage_gates", "manual_status", "INTEGER NOT NULL DEFAULT 0"], ["suppliers", "supply_type", "TEXT NOT NULL DEFAULT '产品'"],
+  ["product_stage_gates", "task_detail", "TEXT DEFAULT ''"], ["product_stage_gates", "due_days", "INTEGER DEFAULT 3"], ["product_stage_gates", "manual_status", "INTEGER NOT NULL DEFAULT 0"], ["product_stage_gates", "evidence_note", "TEXT DEFAULT ''"], ["product_stage_gates", "confirmed_by", "TEXT DEFAULT ''"], ["product_stage_gates", "confirmed_at", "TEXT DEFAULT ''"], ["suppliers", "supply_type", "TEXT NOT NULL DEFAULT '产品'"],
 ].forEach(([table, column, definition]) => ensureColumn(table, column, definition));
 runKeywordMigrations(db);
 runOperationsMigrations(db);
@@ -279,7 +279,8 @@ if (isFreshDatabase && count("ad_search_terms") === 0) insert("ad_search_terms",
 if (isFreshDatabase && count("restock_plans") === 0) insert("restock_plans", ["product_id", "planned_date", "quantity", "status", "owner", "note"], { product_id: primaryProduct.id, planned_date: "2026-07-27", quantity: 3000, status: "进行中", owner: "李娜", note: "第 2 批补货，预计 25 天到仓" });
 if (isFreshDatabase && count("team_members") === 0) [ ["张磊", "运营负责人", "zhang@example.local", "产品、Listing、关键词、广告、任务"], ["李娜", "供应链负责人", "li@example.local", "供应商、采购、库存、补货、任务"], ["陈晨", "产品开发", "chen@example.local", "选品、改品、产品资料、任务"] ].forEach(([name, role, email, permission_scope]) => insert("team_members", ["name", "role", "email", "status", "permission_scope"], { name, role, email, status: "启用", permission_scope }));
 if (isFreshDatabase && count("field_definitions") === 0) [ ["产品", "目标毛利率", "target_margin", "数值", 1], ["Listing", "文案版本", "copy_version", "文本", 0], ["广告", "ACoS", "acos", "数值", 0] ].forEach(([module, label, field_key, field_type, required]) => insert("field_definitions", ["module", "label", "field_key", "field_type", "required", "options"], { module, label, field_key, field_type, required, options: "" }));
-if (isFreshDatabase && count("system_settings") === 0) [ ["workspace_name", "Amazon Product OS"], ["default_marketplace", "美国站"], ["default_currency", "CNY"], ["default_safety_days", "30"] ].forEach(([setting_key, setting_value]) => insert("system_settings", ["setting_key", "setting_value"], { setting_key, setting_value }));
+if (isFreshDatabase && count("system_settings") === 0) [ ["workspace_name", "Amazon Product OS"], ["default_marketplace", "美国站"], ["default_currency", "CNY"], ["default_safety_days", "30"], ["current_member_id", ""] ].forEach(([setting_key, setting_value]) => insert("system_settings", ["setting_key", "setting_value"], { setting_key, setting_value }));
+db.prepare("INSERT OR IGNORE INTO system_settings (setting_key, setting_value) VALUES ('current_member_id', '')").run();
 
 const stageOrder = ["选品中", "已立项", "开发中", "待上架", "销售中"];
 const stageGateTemplates = {
@@ -417,7 +418,7 @@ const resourceConfigs = {
   adSearchTerms: { table: "ad_search_terms", fields: ["product_id", "campaign_id", "term", "match_type", "source", "clicks", "spend", "sales", "acos", "action", "status"] },
   restockPlans: { table: "restock_plans", fields: ["product_id", "planned_date", "quantity", "status", "owner", "note"] },
   productVariants: { table: "product_variants", fields: ["product_id", "store", "marketplace", "spu", "parent_asin", "child_asin", "sku", "variant_name", "variant_attributes", "status", "unit_cost", "packaging_cost", "freight_cost", "fba_fee", "referral_rate"] },
-  stageGates: { table: "product_stage_gates", fields: ["product_id", "stage", "gate_key", "title", "task_detail", "pass_criteria", "owner", "due_days", "required", "status", "evidence_note"] },
+  stageGates: { table: "product_stage_gates", fields: ["product_id", "stage", "gate_key", "title", "task_detail", "pass_criteria", "owner", "due_days", "required", "status", "evidence_note", "confirmed_by", "confirmed_at"] },
   skuProfitSnapshots: { table: "sku_profit_snapshots", fields: ["product_id", "variant_id", "period", "revenue", "units", "purchase_cost", "packaging_cost", "freight_cost", "fba_fee", "referral_fee", "ad_spend", "refund_amount", "net_profit", "profit_margin"] },
   teamMembers: { table: "team_members", fields: ["name", "role", "email", "status", "permission_scope"] },
   fieldDefinitions: { table: "field_definitions", fields: ["module", "label", "field_key", "field_type", "required", "options"] },
@@ -433,6 +434,18 @@ const productHistoryFields = [
 const app = express();
 app.use(express.json({ limit: "5mb" }));
 const queryAll = (table) => db.prepare(`SELECT * FROM ${table} ORDER BY ${table === "system_settings" ? "setting_key" : "id"} DESC`).all();
+function currentMemberContext() {
+  const setting = db.prepare("SELECT setting_value FROM system_settings WHERE setting_key = 'current_member_id'").get();
+  const memberId = Number(setting?.setting_value || 0);
+  const member = Number.isInteger(memberId) && memberId > 0
+    ? db.prepare("SELECT * FROM team_members WHERE id = ? AND status = '启用'").get(memberId)
+    : null;
+  return {
+    member: member || null,
+    configured: Boolean(member),
+    message: member ? "" : "尚未设置当前工作成员，请前往系统设置选择一名启用成员。",
+  };
+}
 installKeywordRoutes({ app, db });
 installOperationsRoutes({ app, db });
 installDecisionRoutes({ app, db });
@@ -448,7 +461,20 @@ app.get("/api/bootstrap", (_req, res) => {
     selectionProjects: queryAll("selection_projects"),
     teamMembers: queryAll("team_members"),
     systemSettings: queryAll("system_settings"),
+    currentMember: currentMemberContext(),
     latestImportBatches: db.prepare("SELECT * FROM data_import_batches ORDER BY id DESC LIMIT 10").all(),
+  });
+});
+
+app.get("/api/current-member/work", (_req, res) => {
+  const currentMember = currentMemberContext();
+  if (!currentMember.member) return res.status(409).json({ ...currentMember, products: [], tasks: [], reviews: [] });
+  const { name } = currentMember.member;
+  res.json({
+    ...currentMember,
+    products: db.prepare("SELECT * FROM products WHERE owner = ? ORDER BY id DESC").all(name),
+    tasks: db.prepare("SELECT * FROM tasks WHERE assignee = ? ORDER BY id DESC").all(name),
+    reviews: db.prepare("SELECT * FROM decisions WHERE owner = ? ORDER BY review_date ASC, id DESC").all(name),
   });
 });
 
@@ -585,7 +611,17 @@ app.post("/api/records/:resource", (req, res) => {
   const config = resourceConfigs[req.params.resource];
   if (!config) return res.status(404).json({ error: "未知记录类型。" });
   try {
-    const id = insert(config.table, config.fields, req.body);
+    const payload = { ...req.body };
+    if (req.params.resource === "stageGates" && payload.status === "已完成") {
+      const evidenceNote = String(payload.evidence_note ?? "").trim();
+      const currentMember = currentMemberContext();
+      if (Number(payload.required ?? 1) && !evidenceNote) return res.status(400).json({ error: "必填关卡完成前请填写凭证说明。" });
+      if (Number(payload.required ?? 1) && !currentMember.member) return res.status(400).json({ error: currentMember.message });
+      payload.evidence_note = evidenceNote;
+      payload.confirmed_by = currentMember.member?.name || "";
+      payload.confirmed_at = new Date().toISOString();
+    }
+    const id = insert(config.table, config.fields, payload);
     const record = db.prepare(`SELECT * FROM ${config.table} WHERE id = ?`).get(id);
     if (["selectionProjects", "supplierQuotes", "listings", "keywords", "adCampaigns", "inventory", "inspections", "productVariants", "stageGates"].includes(req.params.resource) && record.product_id) {
       syncStageGates(record.product_id);
@@ -616,9 +652,30 @@ app.patch("/api/records/:resource/:id", (req, res) => {
   const current = db.prepare(`SELECT * FROM ${config.table} WHERE id = ?`).get(req.params.id);
   if (!current) return res.status(404).json({ error: "未找到该记录。" });
   const next = { ...current, ...req.body };
+  if (req.params.resource === "stageGates") {
+    // Completion evidence is server-authored so a client cannot impersonate another member.
+    next.confirmed_by = current.confirmed_by || "";
+    next.confirmed_at = current.confirmed_at || "";
+    if (req.body.status === "已完成") {
+      const evidenceNote = String(req.body.evidence_note ?? current.evidence_note ?? "").trim();
+      const currentMember = currentMemberContext();
+      if (Number(current.required) && !evidenceNote) return res.status(400).json({ error: "必填关卡完成前请填写凭证说明。" });
+      if (Number(current.required) && !currentMember.member) return res.status(400).json({ error: currentMember.message });
+      next.evidence_note = evidenceNote;
+      next.confirmed_by = currentMember.member?.name || "";
+      next.confirmed_at = new Date().toISOString();
+    } else if (["待完成", "不适用"].includes(req.body.status)) {
+      next.evidence_note = "";
+      next.confirmed_by = "";
+      next.confirmed_at = "";
+    }
+  }
   const assignments = config.fields.map((field) => `${field} = ?`).join(", ");
   if (req.params.resource === "supplierQuotes" && Number(next.selected)) db.prepare("UPDATE supplier_quotes SET selected = 0 WHERE product_id = ?").run(current.product_id);
   db.prepare(`UPDATE ${config.table} SET ${assignments} WHERE id = ?`).run(...config.fields.map((field) => next[field] ?? null), req.params.id);
+  if (req.params.resource === "teamMembers" && next.status !== "启用") {
+    db.prepare("UPDATE system_settings SET setting_value = '', updated_at = CURRENT_TIMESTAMP WHERE setting_key = 'current_member_id' AND setting_value = ?").run(String(current.id));
+  }
   if (req.params.resource === "stageGates" && req.body.status !== undefined) {
     const taskTitle = gateTaskTitle(current.stage, current.title);
     if (["待完成", "不适用", "已完成"].includes(req.body.status)) {
@@ -647,6 +704,9 @@ app.delete("/api/records/:resource/:id", (req, res) => {
     const references = db.prepare("SELECT (SELECT COUNT(*) FROM supplier_quotes WHERE supplier_id = ?) + (SELECT COUNT(*) FROM quality_inspections WHERE supplier_id = ?) + (SELECT COUNT(*) FROM products WHERE supplier_id = ?) AS count").get(req.params.id, req.params.id, req.params.id);
     if (Number(references.count)) return res.status(400).json({ error: "该供应商已有报价或质检记录，请先处理关联记录后再删除。" });
   }
+  if (req.params.resource === "teamMembers") {
+    db.prepare("UPDATE system_settings SET setting_value = '', updated_at = CURRENT_TIMESTAMP WHERE setting_key = 'current_member_id' AND setting_value = ?").run(String(current.id));
+  }
   if (req.params.resource === "stageGates") db.prepare("DELETE FROM tasks WHERE product_id = ? AND title = ? AND task_type = '阶段关卡'").run(current.product_id, gateTaskTitle(current.stage, current.title));
   if (req.params.resource === "listings") db.prepare("UPDATE listing_assets SET listing_id = NULL WHERE listing_id = ?").run(req.params.id);
   if (req.params.resource === "adCampaigns") db.prepare("UPDATE ad_search_terms SET campaign_id = NULL WHERE campaign_id = ?").run(req.params.id);
@@ -667,8 +727,15 @@ app.delete("/api/records/:resource/:id", (req, res) => {
 });
 
 app.put("/api/settings", (req, res) => {
-  const allowed = ["workspace_name", "default_marketplace", "default_currency", "keyword_low_confidence_threshold", "lingxing_marketplace_mapping", "lingxing_store_mapping"];
+  const allowed = ["workspace_name", "default_marketplace", "default_currency", "keyword_low_confidence_threshold", "lingxing_marketplace_mapping", "lingxing_store_mapping", "current_member_id"];
   const settings = req.body?.settings || {};
+  if (settings.current_member_id !== undefined && String(settings.current_member_id ?? "").trim() !== "") {
+    const memberId = Number(settings.current_member_id);
+    const member = Number.isInteger(memberId) && memberId > 0
+      ? db.prepare("SELECT id FROM team_members WHERE id = ? AND status = '启用'").get(memberId)
+      : null;
+    if (!member) return res.status(400).json({ error: "当前工作成员必须是一名启用的系统成员。" });
+  }
   for (const key of allowed) if (settings[key] !== undefined) db.prepare("INSERT INTO system_settings (setting_key, setting_value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = CURRENT_TIMESTAMP").run(key, String(settings[key] ?? ""));
   res.json(queryAll("system_settings"));
 });

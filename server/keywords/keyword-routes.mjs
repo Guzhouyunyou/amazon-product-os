@@ -23,7 +23,13 @@ const CONTEXT_ARRAY_FIELDS = [
 const MAX_BATCH_SIZE = 40;
 const BULK_TASK_BATCH_SIZE = 40;
 const MAX_KEYWORD_LENGTH = 200;
+const MAX_BULK_UPDATE_SIZE = 500;
 const DEEPSEEK_MODELS = new Set(["deepseek-v4-flash", "deepseek-v4-pro"]);
+const KEYWORD_BATCH_FIELDS = new Map([
+  ["ad_status", 100],
+  ["listing_placement", 100],
+  ["owner", 200],
+]);
 const envFilePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env");
 const sellerSpriteUpload = multer({
   storage: multer.memoryStorage(),
@@ -113,6 +119,32 @@ function validateFinalFields(body, current) {
   if (!Number.isInteger(Number(next.final_purchase_intent_level)) || Number(next.final_purchase_intent_level) < 1 || Number(next.final_purchase_intent_level) > 5) throw new Error("正式购买意图必须在 1 到 5 之间。");
   if (!PRODUCT_FITS.has(next.final_product_fit) || !AD_ROLES.has(next.final_ad_role) || !NEGATIVE_LEVELS.has(next.final_negative_level)) throw new Error("正式分类枚举无效。");
   return { ...next, final_subcategories_json: JSON.stringify(next.final_subcategories) };
+}
+
+function validateKeywordBatchUpdate(body) {
+  if (!Array.isArray(body?.keywordIds) || !body.keywordIds.length) throw new Error("请至少选择一个关键词。");
+  if (body.keywordIds.length > MAX_BULK_UPDATE_SIZE) throw new Error(`单次最多修改 ${MAX_BULK_UPDATE_SIZE} 个关键词。`);
+  const parsedIds = body.keywordIds.map(numericId);
+  if (parsedIds.some((id) => !id)) throw new Error("关键词 ID 无效。");
+  const keywordIds = [...new Set(parsedIds)];
+  const changes = body?.changes;
+  if (!changes || typeof changes !== "object" || Array.isArray(changes)) throw new Error("请提供要批量修改的字段。");
+  const entries = Object.entries(changes);
+  if (!entries.length) throw new Error("请至少修改一个字段。");
+  const unknown = entries.map(([field]) => field).filter((field) => !KEYWORD_BATCH_FIELDS.has(field));
+  if (unknown.length) throw new Error(`不支持批量修改字段：${unknown.join("、")}。`);
+  const normalizedChanges = {};
+  for (const [field, value] of entries) {
+    if (typeof value !== "string") throw new Error(`${field} 必须是文本。`);
+    const normalized = value.trim();
+    if (normalized.length > KEYWORD_BATCH_FIELDS.get(field)) throw new Error(`${field} 内容过长。`);
+    normalizedChanges[field] = normalized;
+  }
+  return {
+    keywordIds,
+    duplicateCount: body.keywordIds.length - keywordIds.length,
+    changes: normalizedChanges,
+  };
 }
 
 function currentClassificationsForKeywords(db, keywordIds) {
@@ -577,6 +609,38 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
     res.json({ product, context, contextComplete: contextIsComplete(context), keywords: rows, stats, recentRuns, activeClassificationRun: toPublicRun(activeClassificationRun), latestBulkClassificationRun: toPublicRun(latestBulkClassificationRun), activeExplanationRun, latestExplanationRun, classifier: classifierPublicConfig(), adAggregation: { available: true, source: "ad_search_terms" } });
   });
 
+  app.patch("/api/products/:productId/keywords/batch", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    try {
+      const { keywordIds, duplicateCount, changes } = validateKeywordBatchUpdate(req.body);
+      const placeholders = keywordIds.map(() => "?").join(",");
+      const existingIds = new Set(db.prepare(`SELECT id FROM keywords WHERE product_id = ? AND id IN (${placeholders})`).all(product.id, ...keywordIds).map((row) => row.id));
+      const updatedIds = keywordIds.filter((id) => existingIds.has(id));
+      const failedKeywordIds = keywordIds.filter((id) => !existingIds.has(id));
+      const fields = Object.keys(changes);
+      const assignments = fields.map((field) => `${field} = ?`).join(", ");
+      const update = db.prepare(`UPDATE keywords SET ${assignments}, updated_at = CURRENT_TIMESTAMP WHERE product_id = ? AND id = ?`);
+      transaction(db, () => {
+        for (const keywordId of updatedIds) {
+          const result = update.run(...fields.map((field) => changes[field]), product.id, keywordId);
+          if (Number(result.changes) !== 1) throw new Error("关键词批量修改未完整保存。");
+        }
+      });
+      // Deliberately updates only keyword execution fields. Classification and
+      // human-review columns remain untouched by this endpoint.
+      res.json({
+        productId: product.id,
+        updatedCount: updatedIds.length,
+        failedCount: failedKeywordIds.length,
+        skippedCount: duplicateCount,
+        failedKeywordIds,
+      });
+    } catch (error) {
+      res.status(400).json({ error: error?.message || "关键词批量修改失败。" });
+    }
+  });
+
   app.post("/api/products/:productId/keywords/recalculate-scores", (req, res) => {
     const product = productOr404(db, req.params.productId, res);
     if (!product) return;
@@ -685,6 +749,18 @@ export function installKeywordRoutes({ app, db, classifier: suppliedClassifier }
   });
 
   app.get("/api/products/:productId/keywords/classification-runs/:runId", (req, res) => {
+    const product = productOr404(db, req.params.productId, res);
+    if (!product) return;
+    const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ? AND product_id = ?").get(numericId(req.params.runId), product.id);
+    if (!run) return res.status(404).json({ error: "未找到该产品的分析任务。" });
+    const batches = db.prepare("SELECT * FROM keyword_classification_run_batches WHERE run_id = ? ORDER BY batch_index").all(run.id).map(publicTaskBatch);
+    res.json({ run: toPublicRun(run), batches });
+  });
+
+  // A stable, purpose-named alias for clients that poll long-running analysis.
+  // It intentionally returns the same persisted counters as the detail endpoint,
+  // so a page refresh can continue observing the existing task without creating one.
+  app.get("/api/products/:productId/keywords/classification-runs/:runId/status", (req, res) => {
     const product = productOr404(db, req.params.productId, res);
     if (!product) return;
     const run = db.prepare("SELECT * FROM keyword_classification_runs WHERE id = ? AND product_id = ?").get(numericId(req.params.runId), product.id);

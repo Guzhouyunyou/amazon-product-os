@@ -21,7 +21,9 @@ test("navigation and product tabs match the simplified information architecture"
 test("bootstrap is slim and legacy tables remain intact", async () => {
   const bootstrap = await request(server.baseUrl, "/api/bootstrap");
   assert.equal(bootstrap.response.status, 200);
-  assert.deepEqual(Object.keys(bootstrap.body), ["products", "activeProduct", "tasks", "decisions", "selectionProjects", "teamMembers", "systemSettings", "latestImportBatches"]);
+  assert.deepEqual(Object.keys(bootstrap.body), ["products", "activeProduct", "tasks", "decisions", "selectionProjects", "teamMembers", "systemSettings", "currentMember", "latestImportBatches"]);
+  assert.equal(bootstrap.body.currentMember.configured, false);
+  assert.equal(bootstrap.body.currentMember.member, null);
   const db = new DatabaseSync(server.databasePath, { readOnly: true });
   const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
   for (const table of ["suppliers", "supplier_quotes", "quality_inspections", "ad_campaigns", "ad_search_terms", "sales_daily", "inventory_snapshots", "restock_plans", "product_variants", "sku_profit_snapshots"]) assert.equal(tables.has(table), true, `${table} should remain`);
@@ -32,6 +34,8 @@ test("migrations add the decision and snapshot model idempotently", async () => 
   const db = new DatabaseSync(server.databasePath, { readOnly: true });
   const productColumns = new Set(db.prepare("PRAGMA table_info(products)").all().map((row) => row.name));
   for (const column of ["lingxing_product_id", "lingxing_spu", "primary_sku", "external_sync_at", "external_sync_source"]) assert.equal(productColumns.has(column), true);
+  const gateColumns = new Set(db.prepare("PRAGMA table_info(product_stage_gates)").all().map((row) => row.name));
+  for (const column of ["evidence_note", "confirmed_by", "confirmed_at"]) assert.equal(gateColumns.has(column), true);
   const selectionColumns = new Set(db.prepare("PRAGMA table_info(selection_projects)").all().map((row) => row.name));
   for (const column of ["market_evidence", "competitor_asins", "customer_pain_points", "product_opportunity", "differentiation_plan", "patent_compliance_risk", "target_cost", "cost_ceiling", "validation_plan", "lingxing_reference"]) assert.equal(selectionColumns.has(column), true);
   const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
@@ -62,12 +66,33 @@ test("operations analysis is product-scoped and exposes missing freshness", asyn
 });
 
 test("stage gate manual completion persists without local ERP records", async () => {
-  const product = (await request(server.baseUrl, "/api/bootstrap")).body.products.find((item) => item.stage === "开发中");
+  const bootstrap = (await request(server.baseUrl, "/api/bootstrap")).body;
+  const member = bootstrap.teamMembers.find((item) => item.status === "启用");
+  const noCurrentMember = await request(server.baseUrl, "/api/current-member/work");
+  assert.equal(noCurrentMember.response.status, 409);
+  const invalidMember = await request(server.baseUrl, "/api/settings", { method: "PUT", body: JSON.stringify({ settings: { current_member_id: "999999" } }) });
+  assert.equal(invalidMember.response.status, 400);
+  const savedSettings = await request(server.baseUrl, "/api/settings", { method: "PUT", body: JSON.stringify({ settings: { current_member_id: member.id } }) });
+  assert.equal(savedSettings.response.status, 200);
+  const currentMember = (await request(server.baseUrl, "/api/bootstrap")).body.currentMember;
+  assert.equal(currentMember.member.id, member.id);
+  const myWork = await request(server.baseUrl, "/api/current-member/work");
+  assert.equal(myWork.response.status, 200);
+  assert.equal(myWork.body.member.id, member.id);
+  const product = bootstrap.products.find((item) => item.stage === "开发中");
   const overview = (await request(server.baseUrl, `/api/products/${product.id}/decision-overview`)).body;
   const gate = overview.gateSummary.gates.find((item) => item.stage === product.stage && item.status !== "已完成");
+  const withoutEvidence = await request(server.baseUrl, `/api/records/stageGates/${gate.id}`, { method: "PATCH", body: JSON.stringify({ status: "已完成" }) });
+  assert.equal(withoutEvidence.response.status, 400);
   const completed = await request(server.baseUrl, `/api/records/stageGates/${gate.id}`, { method: "PATCH", body: JSON.stringify({ status: "已完成", evidence_note: "领星记录 LX-TEST 已复核" }) });
   assert.equal(completed.body.status, "已完成");
   assert.equal(completed.body.evidence_note, "领星记录 LX-TEST 已复核");
+  assert.equal(completed.body.confirmed_by, member.name);
+  assert.match(completed.body.confirmed_at, /^\d{4}-\d{2}-\d{2}T/);
   const refreshed = (await request(server.baseUrl, `/api/products/${product.id}/decision-overview`)).body.gateSummary.gates.find((item) => item.id === gate.id);
   assert.equal(refreshed.status, "已完成");
+  const reopened = await request(server.baseUrl, `/api/records/stageGates/${gate.id}`, { method: "PATCH", body: JSON.stringify({ status: "待完成" }) });
+  assert.equal(reopened.body.evidence_note, "");
+  assert.equal(reopened.body.confirmed_by, "");
+  assert.equal(reopened.body.confirmed_at, "");
 });

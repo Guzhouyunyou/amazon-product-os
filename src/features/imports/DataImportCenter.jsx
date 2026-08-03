@@ -11,6 +11,15 @@ const fields = [
   ["stock_days", "库存天数"], ["expected_stockout_date", "预计断货日期"], ["currency", "币种"],
   ["marketplace", "站点"], ["store", "店铺"], ["sku", "SKU"], ["asin", "ASIN"],
 ];
+const batchColumns = [
+  { key: "id", title: "批次", width: 68, sortable: true, render: (row) => `#${row.id}` }, { key: "source_system", title: "来源", width: 100 },
+  { key: "report_type", title: "报告", width: 105 }, { key: "file_name", title: "文件", width: 220 },
+  { key: "period_start", title: "开始", width: 108, sortable: true }, { key: "period_end", title: "结束", width: 108, sortable: true },
+  { key: "status", title: "状态", width: 80 }, { key: "created_rows", title: "新增", align: "right", width: 68, sortable: true },
+  { key: "updated_rows", title: "更新", align: "right", width: 68, sortable: true }, { key: "failed_rows", title: "失败", align: "right", width: 68, sortable: true },
+  { key: "completed_at", title: "完成时间", width: 156, sortable: true },
+];
+const countLabels = { total: "总行数", valid: "有效行", invalid: "错误行", create: "待新增", update: "待更新", duplicate: "重复行" };
 
 async function fileHash(file) {
   const buffer = await file.arrayBuffer();
@@ -26,6 +35,9 @@ export default function DataImportCenter({ products, activeProductId, onRefresh,
   const [mapping, setMapping] = useState({});
   const [batches, setBatches] = useState([]);
   const [overwrite, setOverwrite] = useState(false);
+  const [batchSource, setBatchSource] = useState("");
+  const [batchStatus, setBatchStatus] = useState("");
+  const [batchDate, setBatchDate] = useState("");
   const loadBatches = async () => {
     try { setBatches((await requestJson("/api/import-batches?limit=50")).batches); }
     catch (error) { notify(error.message); }
@@ -62,7 +74,10 @@ export default function DataImportCenter({ products, activeProductId, onRefresh,
       setPreview(null); setFileData(null); setOverwrite(false); await loadBatches(); await onRefresh();
     } catch (error) { notify(error.message); }
   };
-  const visibleBatches = useMemo(() => batches.filter((batch) => !productId || String(batch.product_id) === productId), [batches, productId]);
+  const visibleBatches = useMemo(() => batches.filter((batch) => (!productId || String(batch.product_id) === productId)
+    && (!batchSource || batch.source_system === batchSource)
+    && (!batchStatus || batch.status === batchStatus)
+    && (!batchDate || String(batch.completed_at || batch.created_at || "").slice(0, 10) === batchDate)), [batches, productId, batchSource, batchStatus, batchDate]);
   return (
     <section className="module-page import-center">
       <header className="module-header"><div><p>External Data Intake</p><h1>数据接入</h1><span>外部数据以只读快照进入决策系统；修正通过回滚与重新导入完成。</span></div></header>
@@ -70,7 +85,9 @@ export default function DataImportCenter({ products, activeProductId, onRefresh,
       <div className="import-layout">
         <section className="panel-card"><div className="panel-title"><div><h2>导入新批次</h2><span>CSV 不执行公式，仅解析文本值</span></div></div>
           <div className="import-form"><label>关联产品项目<select value={productId} onChange={(event) => { setProductId(event.target.value); setPreview(null); }}>{products.map((product) => <option key={product.id} value={product.id}>{product.name}</option>)}</select></label><label className={`import-dropzone ${source !== "领星经营报告" ? "disabled" : ""}`}><UploadCloud size={25}/><b>{source === "领星经营报告" ? "选择领星经营 CSV" : "该来源尚未开放"}</b><small>文件将关联：{selectedProduct?.name || "未选择产品"}</small><input type="file" accept=".csv,text/csv" disabled={source !== "领星经营报告" || !productId} onChange={(event) => parseFile(event.target.files?.[0])}/></label></div>
-          {preview && <div className="import-preview-panel"><div className="import-counts">{Object.entries(preview.counts).map(([key, count]) => <span key={key}>{key}<b>{count}</b></span>)}</div>{preview.duplicate && <p className="import-warning"><AlertTriangle size={14}/>该文件哈希已存在，提交会被阻止。</p>}<h3>字段映射</h3><div className="import-mapping-grid">{fields.map(([field, label]) => <label key={field}>{label}<select value={mapping[field] || ""} onChange={(event) => { const next = { ...mapping, [field]: event.target.value }; setMapping(next); rerunPreview(next); }}><option value="">不映射</option>{fileData.headers.map((header) => <option key={header}>{header}</option>)}</select></label>)}</div>
+          {preview && <div className="import-preview-panel"><div className="import-counts">{Object.entries(preview.counts).map(([key, count]) => <span key={key}>{countLabels[key] || key}<b>{count}</b></span>)}</div>{preview.duplicate && <p className="import-warning"><AlertTriangle size={14}/>该文件哈希已存在，提交会被阻止。</p>}<h3>字段映射</h3><div className="import-mapping-grid">{fields.map(([field, label]) => <label key={field}>{label}<select value={mapping[field] || ""} onChange={(event) => setMapping({ ...mapping, [field]: event.target.value })}><option value="">不映射</option>{fileData.headers.map((header) => <option key={header}>{header}</option>)}</select></label>)}</div>
+            <div className="import-preview-actions"><button className="secondary" onClick={() => rerunPreview()}>重新校验</button></div>
+            {preview.preview?.length > 0 && <div className="import-raw-preview"><h3>前 10 行预览</h3><DataTable rows={preview.preview.slice(0, 10)} columns={Object.keys(preview.preview[0]).slice(0, 8).map((key) => ({ key, title: key, width: 130 }))} empty="暂无可预览数据"/></div>}
             {preview.counts.update > 0 && <label className="overwrite-check"><input type="checkbox" checked={overwrite} onChange={(event) => setOverwrite(event.target.checked)}/>覆盖同期间快照，并保存覆盖前版本用于一键回滚</label>}
             {preview.errors.length > 0 && <div className="import-errors">{preview.errors.slice(0, 8).map((error, index) => <p key={index}>第 {error.row} 行：{error.message}</p>)}</div>}
             <div className="import-preview-actions"><button className="secondary" onClick={() => { setPreview(null); setFileData(null); }}>取消</button><button className="primary" disabled={preview.requiredMissing.length > 0 || preview.duplicate} onClick={commit}><FileUp size={15}/>确认导入</button></div>
@@ -78,7 +95,7 @@ export default function DataImportCenter({ products, activeProductId, onRefresh,
         </section>
         <section className="panel-card import-guide"><div className="panel-title"><div><h2>数据边界</h2><span>领星为经营执行权威</span></div></div><ul><li>必填：开始日期、结束日期、销量、销售额。</li><li>金额按币种分开存储，不做跨币种求和。</li><li>快照不能在前端直接编辑。</li><li>重复文件哈希会被阻止。</li><li>覆盖同期间数据会保留回滚版本。</li></ul></section>
       </div>
-      <section className="panel-card batch-history"><div className="panel-title"><div><h2>导入批次历史</h2><span>{visibleBatches.length} 个批次</span></div></div><DataTable rows={visibleBatches} columns={["id", "source_system", "report_type", "file_name", "period_start", "period_end", "status", "created_rows", "updated_rows", "failed_rows", "completed_at"]} labels={["批次", "来源", "报告", "文件", "开始", "结束", "状态", "新增", "更新", "失败", "完成时间"]} renderCell={(row, column) => column === "id" ? `#${row.id}` : (row[column] ?? "—")} actionLabel="回滚" onOpen={(batch) => batch.status !== "rolled_back" && onConfirmRollback(batch, async () => { try { const result = await requestJson(`/api/import-batches/${batch.id}/rollback`, { method: "POST", body: {} }); notify(`批次 #${batch.id} 已回滚：删除 ${result.deleted}，恢复 ${result.restored}。`); await loadBatches(); await onRefresh(); } catch (error) { notify(error.message); } })} empty="暂无导入批次"/></section>
+      <section className="panel-card batch-history"><div className="panel-title"><div><h2>导入批次历史</h2><span>{visibleBatches.length} 个批次</span></div></div><div className="task-filter-bar"><select value={batchSource} onChange={(event) => setBatchSource(event.target.value)}><option value="">全部来源</option>{[...new Set(batches.map((batch) => batch.source_system).filter(Boolean))].map((item) => <option key={item}>{item}</option>)}</select><select value={batchStatus} onChange={(event) => setBatchStatus(event.target.value)}><option value="">全部状态</option>{[...new Set(batches.map((batch) => batch.status).filter(Boolean))].map((item) => <option key={item}>{item}</option>)}</select><label>完成日期<input type="date" value={batchDate} onChange={(event) => setBatchDate(event.target.value)}/></label></div><DataTable rows={visibleBatches} columns={batchColumns} defaultSort={{ key: "completed_at", direction: "desc" }} actionLabel="回滚" onOpen={(batch) => batch.status !== "rolled_back" && onConfirmRollback(batch, async () => { try { const result = await requestJson(`/api/import-batches/${batch.id}/rollback`, { method: "POST", body: {} }); notify(`批次 #${batch.id} 已回滚：删除 ${result.deleted}，恢复 ${result.restored}。`); await loadBatches(); await onRefresh(); } catch (error) { notify(error.message); } })} empty="暂无导入批次"/></section>
     </section>
   );
 }

@@ -136,3 +136,52 @@ test("人工结果被跳过，取消任务不会启动后续批次，详情可�
     assert.ok(protectedRows.every((row) => row.final_primary_category === "core_exact"));
   } finally { await fixture.close(); }
 });
+
+test("关键词执行字段批量修改只用一个事务，并保留人工审核结果", async () => {
+  const fixture = await setup();
+  try {
+    const [firstId, secondId] = addKeywords(fixture.db, 2);
+    addProtectedClassification(fixture.db, firstId, { status: "modified", manual: 1, final: true });
+    const updated = await fixture.request("/api/products/1/keywords/batch", {
+      method: "PATCH",
+      body: JSON.stringify({
+        keywordIds: [firstId, secondId, secondId, 999999],
+        changes: { ad_status: "测试中", listing_placement: "标题" },
+      }),
+    });
+    assert.equal(updated.response.status, 200);
+    assert.deepEqual({ updated: updated.body.updatedCount, failed: updated.body.failedCount, skipped: updated.body.skippedCount }, { updated: 2, failed: 1, skipped: 1 });
+    assert.deepEqual(
+      fixture.db.prepare("SELECT ad_status, listing_placement FROM keywords WHERE id IN (?, ?) ORDER BY id").all(firstId, secondId).map((row) => ({ ...row })),
+      [
+        { ad_status: "测试中", listing_placement: "标题" },
+        { ad_status: "测试中", listing_placement: "标题" },
+      ],
+    );
+    assert.deepEqual(
+      { ...fixture.db.prepare("SELECT review_status, manual_override, final_primary_category FROM keyword_classifications WHERE keyword_id = ?").get(firstId) },
+      { review_status: "modified", manual_override: 1, final_primary_category: "core_exact" },
+    );
+    const rejected = await fixture.request("/api/products/1/keywords/batch", {
+      method: "PATCH",
+      body: JSON.stringify({ keywordIds: [firstId], changes: { final_primary_category: "irrelevant" } }),
+    });
+    assert.equal(rejected.response.status, 400);
+    assert.equal(fixture.db.prepare("SELECT ad_status FROM keywords WHERE id = ?").get(firstId).ad_status, "测试中");
+  } finally { await fixture.close(); }
+});
+
+test("关键词长任务状态接口可在任务执行期间读取已保存进度", async () => {
+  const fixture = await setup({ classifier: createClassifier({ delay: 20 }) });
+  try {
+    addKeywords(fixture.db, 41);
+    const started = await fixture.request("/api/products/1/keywords/classify-all-unclassified", { method: "POST" });
+    const status = await fixture.request(`/api/products/1/keywords/classification-runs/${started.body.runId}/status`);
+    assert.equal(status.response.status, 200);
+    assert.equal(status.body.run.total_count, 41);
+    assert.equal(status.body.batches.length, 2);
+    const completed = await waitForTerminal(fixture.request, started.body.runId);
+    assert.equal(completed.run.status, "completed");
+    assert.equal(completed.run.processed_count, completed.run.total_count);
+  } finally { await fixture.close(); }
+});

@@ -53,6 +53,8 @@ export function runOperationsMigrations(db) {
     ["listings", "adoption_status", "TEXT DEFAULT 'draft'"],
     ["listings", "review_note", "TEXT DEFAULT ''"],
     ["product_stage_gates", "evidence_note", "TEXT DEFAULT ''"],
+    ["product_stage_gates", "confirmed_by", "TEXT DEFAULT ''"],
+    ["product_stage_gates", "confirmed_at", "TEXT DEFAULT ''"],
   ].forEach(([table, column, definition]) => ensureColumn(db, table, column, definition));
 
   db.exec(`
