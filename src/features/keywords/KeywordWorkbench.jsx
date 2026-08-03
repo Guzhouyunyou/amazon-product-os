@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   ChevronDown,
   Download,
   FileUp,
-  FilterX,
   History,
   Plus,
   RefreshCw,
@@ -20,12 +19,19 @@ import {
   PRODUCT_FIT_LABELS,
   REVIEW_LABELS,
 } from "./keywordConstants";
-import { confidence, downloadCsv, number, text } from "./keywordUtils";
+import { confidence, downloadCsv, number, percent, rank, rankSortValue, text } from "./keywordUtils";
 import KeywordAnalyzeDialog from "./KeywordAnalyzeDialog";
 import KeywordContextPanel from "./KeywordContextPanel";
 import KeywordImportModal from "./KeywordImportModal";
+import KeywordImportSourceModal from "./KeywordImportSourceModal";
 import KeywordReviewDrawer from "./KeywordReviewDrawer";
 import KeywordRunHistory from "./KeywordRunHistory";
+import SellerSpriteImportModal from "./SellerSpriteImportModal";
+import KeywordImportHistory from "./KeywordImportHistory";
+import DecisionExplanationDialog from "./DecisionExplanationDialog";
+import KeywordDecisionExplanationBadge from "./KeywordDecisionExplanationBadge";
+import KeywordFilterBar from "./KeywordFilterBar";
+import KeywordSummaryCards from "./KeywordSummaryCards";
 
 const initialFilters = {
   query: "",
@@ -42,6 +48,15 @@ const initialFilters = {
   placement: "",
   override: "",
   classified: "",
+  marketData: "",
+  competitorData: "",
+  marketScore: "",
+  purchaseRate: "",
+  organicRank: "",
+  adRank: "",
+  freshness: "",
+  priority: "",
+  explanation: "",
 };
 const fitRoleHint = `适配度
 完全适配：关键词直接描述本产品。
@@ -61,12 +76,20 @@ Listing 收录：主要用于自然收录，不据此直接加大广告。
 否定候选：可能应排除的低相关或低价值词。`;
 const fieldHints = {
   searchVolume: "关键词在目标站点的月度搜索次数；未导入时显示为 —。",
+  purchaseRate: "搜索购买率 = 购买量 ÷ 搜索量，反映该搜索词的市场购买倾向；不是本产品 Listing 的转化率。",
+  marketOpportunity: "由程序根据最新有效市场快照计算的 0–100 分机会值，综合搜索需求、购买倾向、竞争和供需等信号；不是 AI 主观打分。缺少关键市场数据时分数会受限或显示为 —。",
+  competitorValidation: "由同一关键词关联的来源 ASIN 表现聚合得出，用于验证竞品是否实际获得流量与排名；“缺少验证数据”表示没有可用 ASIN 快照，不等于表现为 0。",
+  ranks: "自然 / 广告排名分别来自最近有效竞品 ASIN 快照。#数字表示已排名；“前 3 页无排名”与“—（缺失）”不同，不能把它们当作排名 0。",
+  ppc: "卖家精灵报告中的 PPC 建议竞价，用于评估广告点击成本和测试预算；不是实际广告花费，也不会自动修改广告活动。",
+  demandSupply: "需供比反映搜索需求与可供商品量的相对关系，通常数值越高代表需求相对供给更强；应结合搜索量、竞争和产品适配度一起判断。",
+  finalPriority: "研究优先级由程序组合语义优先分、市场机会分和竞品验证分计算。R0/R1、无关词、不适配词和强否定词会被硬性限分，不能因高搜索量自动升为高优先级。",
   volumeTier: "系统按当前产品关键词的搜索量相对分布划分：S 最高、A/B/C/D 依次降低；unknown 表示缺少搜索量。",
   competitionCpc: "竞争度为导入的竞争强弱；CPC 为建议单次点击出价，仅用于广告评估，不决定语义分类。",
   primaryCategory: "AI 基于原始英文关键词和产品上下文给出的语义归类，例如核心精准词、属性精准词、邻近类目或无关词。",
   relevanceIntent: "R 为相关性（0–5）：与当前产品的语义贴合度；I 为购买意图（1–5）：搜索者的购买明确程度。",
   negative: "AI 对该词的否定投放建议：无、观察、候选或强否定。它只提供建议，不会自动改变广告状态。",
   confidence: "模型对本次分类判断的可信程度（0%–100%），不是关键词质量、搜索量或销量预测。",
+  explanation: "二次 AI 解释只面向程序选出的前 20% 重点词、否定候选与冲突词。它不会重新分类、重算评分，也不会自动创建否定词或修改广告、Listing。",
 };
 function HeaderHint({ label, onShow, onHide }) {
   return (
@@ -111,10 +134,13 @@ export default function KeywordWorkbench({
   const [selected, setSelected] = useState(new Set());
   const [contextOpen, setContextOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importSource, setImportSource] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [importHistoryOpen, setImportHistoryOpen] = useState(false);
   const [analyzeRows, setAnalyzeRows] = useState(null);
   const [reviewRow, setReviewRow] = useState(null);
   const [deleteRow, setDeleteRow] = useState(null);
+  const [explanationOpen, setExplanationOpen] = useState(false);
   const [lastRefresh, setLastRefresh] = useState(null);
   const [activeHeaderHint, setActiveHeaderHint] = useState(null);
   const [batchValue, setBatchValue] = useState({
@@ -123,10 +149,43 @@ export default function KeywordWorkbench({
     primary: "",
   });
   const [busy, setBusy] = useState(false);
-  const notify = onNotice || (() => {});
+  const [viewMode, setViewMode] = useState(() => localStorage.getItem("keyword-market-view-mode") || "compact");
+  const noticeRef = useRef(onNotice);
+  const pollingRef = useRef(false);
+  const pollingStartedRef = useRef(null);
+  const tableDragRef = useRef(null);
+  const suppressTableClickRef = useRef(false);
+  const [isTableDragging, setIsTableDragging] = useState(false);
+  useEffect(() => { noticeRef.current = onNotice; }, [onNotice]);
+  const notify = useCallback((message) => noticeRef.current?.(message), []);
   const showHeaderHint = (label, hint) => (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
     setActiveHeaderHint({ label, hint, left: rect.left + rect.width / 2, top: rect.top - 8 });
+  };
+  const startTableDrag = (event) => {
+    if (event.button !== 0 || event.target.closest("button, input, select, textarea, a, label")) return;
+    tableDragRef.current = { pointerId: event.pointerId, startX: event.clientX, startScrollLeft: event.currentTarget.scrollLeft, moved: false };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+  const moveTableDrag = (event) => {
+    const drag = tableDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const distance = event.clientX - drag.startX;
+    if (Math.abs(distance) > 3) {
+      drag.moved = true;
+      setIsTableDragging(true);
+      event.currentTarget.scrollLeft = drag.startScrollLeft - distance;
+    }
+  };
+  const endTableDrag = (event) => {
+    const drag = tableDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.moved) {
+      suppressTableClickRef.current = true;
+      window.setTimeout(() => { suppressTableClickRef.current = false; }, 0);
+    }
+    tableDragRef.current = null;
+    setIsTableDragging(false);
   };
   const changeClassifierModel = async (event) => {
     const model = event.target.value;
@@ -145,6 +204,11 @@ export default function KeywordWorkbench({
     } finally {
       setBusy(false);
     }
+  };
+  const changeViewMode = (event) => {
+    const next = event.target.value;
+    setViewMode(next);
+    localStorage.setItem("keyword-market-view-mode", next);
   };
   const load = useCallback(
     async (signal) => {
@@ -173,7 +237,40 @@ export default function KeywordWorkbench({
     load(controller.signal);
     return () => controller.abort();
   }, [load]);
+  useEffect(() => {
+    const active = workbench?.activeClassificationRun || workbench?.activeExplanationRun;
+    if (!active || !["pending", "running"].includes(active.status)) {
+      pollingStartedRef.current = null;
+      return undefined;
+    }
+    if (!pollingStartedRef.current || pollingStartedRef.current.id !== active.id) {
+      pollingStartedRef.current = { id: active.id, startedAt: Date.now() };
+    }
+    let disposed = false;
+    let timer;
+    const schedule = () => { if (!disposed) timer = window.setTimeout(poll, 2000); };
+    const poll = async () => {
+      if (Date.now() - pollingStartedRef.current.startedAt >= 30 * 60 * 1000) {
+        setError("关键词任务已超过 30 分钟未结束，请刷新后查看运行记录。");
+        notify("关键词任务仍未结束，已暂停自动刷新；请检查运行历史。");
+        return;
+      }
+      if (pollingRef.current) return schedule();
+      pollingRef.current = true;
+      try { await load(); } finally { pollingRef.current = false; schedule(); }
+    };
+    schedule();
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [
+    workbench?.activeClassificationRun?.id,
+    workbench?.activeClassificationRun?.status,
+    workbench?.activeExplanationRun?.id,
+    workbench?.activeExplanationRun?.status,
+    load,
+    notify,
+  ]);
   const rows = workbench?.keywords || [];
+  const keywordContext = workbench?.context || {};
   const metrics = useMemo(
     () => ({
       total: rows.length,
@@ -215,7 +312,7 @@ export default function KeywordWorkbench({
               String(c?.ai_purchase_intent_level) === filters.intent) &&
             (!filters.fit || c?.ai_product_fit === filters.fit) &&
             (!filters.role || c?.ai_ad_role === filters.role) &&
-            (!filters.negative || c?.ai_negative_level === filters.negative) &&
+            (!filters.negative || (Array.isArray(filters.negative) ? filters.negative.includes(c?.ai_negative_level) : c?.ai_negative_level === filters.negative)) &&
             (!filters.review || c?.review_status === filters.review) &&
             (!filters.confidence ||
               (filters.confidence === "low"
@@ -233,7 +330,16 @@ export default function KeywordWorkbench({
                 ? Number(c?.manual_override) === 1
                 : Number(c?.manual_override) !== 1)) &&
             (!filters.classified ||
-              (filters.classified === "yes" ? Boolean(c) : !c))
+              (filters.classified === "yes" ? Boolean(c) : !c)) &&
+            (!filters.marketData || (filters.marketData === "yes" ? Boolean(row.market) : !row.market)) &&
+            (!filters.competitorData || (filters.competitorData === "yes" ? Number(row.competitorCount || 0) > 0 : Number(row.competitorCount || 0) === 0)) &&
+            (!filters.marketScore || (filters.marketScore === "available" ? row.market_opportunity_score !== null && row.market_opportunity_score !== undefined : row.market_opportunity_score === null || row.market_opportunity_score === undefined)) &&
+            (!filters.purchaseRate || (filters.purchaseRate === "has" ? row.market?.search_to_purchase_rate !== null && row.market?.search_to_purchase_rate !== undefined : row.market?.search_to_purchase_rate === null || row.market?.search_to_purchase_rate === undefined)) &&
+            (!filters.organicRank || (filters.organicRank === "ranked" ? Number(row.primaryCompetitor?.asin_organic_rank) > 0 : row.primaryCompetitor?.asin_organic_rank_status === filters.organicRank)) &&
+            (!filters.adRank || (filters.adRank === "ranked" ? Number(row.primaryCompetitor?.asin_ad_rank) > 0 : row.primaryCompetitor?.asin_ad_rank_status === filters.adRank)) &&
+            (!filters.priority || (filters.priority === "high" ? Number(row.final_research_priority_score ?? row.research_priority_score) >= 70 : filters.priority === "middle" ? Number(row.final_research_priority_score ?? row.research_priority_score) >= 40 && Number(row.final_research_priority_score ?? row.research_priority_score) < 70 : Number(row.final_research_priority_score ?? row.research_priority_score) < 40)) &&
+            (!filters.explanation || (filters.explanation === "priority" ? row.decision_explanation_type === "priority" : filters.explanation === "negative" ? row.decision_explanation_type === "negative" : filters.explanation === "conflict_review" ? row.decision_explanation_type === "conflict_review" : filters.explanation === "has" ? Boolean(row.decision_explanation) : filters.explanation === "missing" ? row.decision_explanation_type && !row.decision_explanation : filters.explanation === "stale" ? Boolean(row.decision_explanation?.is_stale) : Number(row.decision_explanation?.confidence || 1) < .75)) &&
+            (!filters.freshness || (row.market?.period_end && Math.floor((Date.now() - new Date(row.market.period_end).getTime()) / 86400000) <= Number(filters.freshness)))
           );
         })
         .sort((a, b) =>
@@ -241,6 +347,14 @@ export default function KeywordWorkbench({
             ? a.keyword.localeCompare(b.keyword)
             : sort === "volume"
               ? Number(b.search_volume || 0) - Number(a.search_volume || 0)
+              : sort === "purchase_rate"
+                ? Number(b.market?.search_to_purchase_rate ?? -1) - Number(a.market?.search_to_purchase_rate ?? -1)
+              : sort === "market"
+                ? Number(b.market_opportunity_score ?? -1) - Number(a.market_opportunity_score ?? -1)
+              : sort === "organic_rank"
+                ? rankSortValue(a.primaryCompetitor?.asin_organic_rank, a.primaryCompetitor?.asin_organic_rank_status) - rankSortValue(b.primaryCompetitor?.asin_organic_rank, b.primaryCompetitor?.asin_organic_rank_status)
+              : sort === "ad_rank"
+                ? rankSortValue(a.primaryCompetitor?.asin_ad_rank, a.primaryCompetitor?.asin_ad_rank_status) - rankSortValue(b.primaryCompetitor?.asin_ad_rank, b.primaryCompetitor?.asin_ad_rank_status)
               : sort === "confidence"
                 ? Number(b.classification?.ai_confidence || -1) -
                   Number(a.classification?.ai_confidence || -1)
@@ -251,6 +365,21 @@ export default function KeywordWorkbench({
   );
   const visibleIds = new Set(filtered.map((row) => row.id));
   const selectedRows = filtered.filter((row) => selected.has(row.id));
+  const unclassifiedRows = rows.filter((row) => !row.classification);
+  const activeBulkRun = workbench?.activeClassificationRun;
+  const latestBulkRun = workbench?.latestBulkClassificationRun;
+  const activeExplanationRun = workbench?.activeExplanationRun;
+  const retryExplanationRun = async () => {
+    const run = workbench?.latestExplanationRun;
+    if (!run?.id) return;
+    setBusy(true);
+    try {
+      await requestJson(`/api/products/${product.id}/keywords/explanation-runs/${run.id}/retry-failed`, { method: "POST", body: {} });
+      notify("已开始仅重试失败的二次解释。");
+      await load();
+    } catch (requestError) { notify(requestError.message); }
+    finally { setBusy(false); }
+  };
   const applyMetric = (key) => {
     const map = {
       total: {},
@@ -260,13 +389,9 @@ export default function KeywordWorkbench({
       modified: { review: "modified" },
       rejected: { review: "rejected" },
       low: { confidence: "low" },
-      negative: { negative: "candidate" },
+      negative: { negative: ["candidate", "strong"] },
     };
     setFilters({ ...initialFilters, ...(map[key] || {}) });
-    setSelected(new Set());
-  };
-  const updateFilter = (key, value) => {
-    setFilters((current) => ({ ...current, [key]: value }));
     setSelected(new Set());
   };
   const toggle = (id) =>
@@ -281,6 +406,17 @@ export default function KeywordWorkbench({
         ? new Set()
         : new Set(filtered.map((row) => row.id)),
     );
+  const applyQuickSelection = (value) => {
+    const choices = {
+      page: filtered,
+      filtered,
+      unclassified: unclassifiedRows,
+      pending: rows.filter((row) => row.classification?.review_status === "pending_review"),
+      low: rows.filter((row) => row.classification && Number(row.classification.ai_confidence) < 0.75),
+      clear: [],
+    };
+    setSelected(new Set((choices[value] || []).map((row) => row.id)));
+  };
   const afterMutation = async () => {
     await load();
     await onRefreshBootstrap?.();
@@ -291,16 +427,12 @@ export default function KeywordWorkbench({
     if (!value || !selectedRows.length) return;
     setBusy(true);
     try {
-      await Promise.all(
-        selectedRows.map((row) =>
-          requestJson(`/api/records/keywords/${row.id}`, {
-            method: "PATCH",
-            body: { ...row, [field]: value },
-          }),
-        ),
-      );
+      const result = await requestJson(`/api/products/${product.id}/keywords/batch`, {
+        method: "PATCH",
+        body: { keywordIds: selectedRows.map((row) => row.id), changes: { [field]: value } },
+      });
       notify(
-        `已更新 ${selectedRows.length} 条关键词的${field === "ad_status" ? "广告状态" : "Listing 布局"}。`,
+        `已更新 ${result.updated || 0} 条关键词的${field === "ad_status" ? "广告状态" : "Listing 布局"}${result.skipped ? `，跳过 ${result.skipped} 条` : ""}。`,
       );
       await afterMutation();
     } catch (requestError) {
@@ -359,6 +491,44 @@ export default function KeywordWorkbench({
     } finally {
       setBusy(false);
     }
+  };
+  const recalculateScores = async (targetRows) => {
+    if (!targetRows.length || busy) return;
+    setBusy(true);
+    try {
+      const result = await requestJson(`/api/products/${product.id}/keywords/recalculate-scores`, {
+        method: "POST", body: { keywordIds: targetRows.map((row) => row.id) },
+      });
+      notify(`已重算 ${result.recalculatedCount} 条关键词评分；未调用 AI，人工审核未变更。`);
+      await afterMutation();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
+  };
+  const startAllUnclassified = async () => {
+    if (busy || activeBulkRun || !unclassifiedRows.length) return;
+    setBusy(true);
+    try {
+      const result = await requestJson(`/api/products/${product.id}/keywords/classify-all-unclassified`, { method: "POST", body: {} });
+      notify(`已启动总分析任务：${result.run.total_count} 条关键词，按每批最多 ${result.batchSize} 条串行处理。`);
+      await load();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
+  };
+  const retryFailedRun = async () => {
+    if (busy || !latestBulkRun?.id) return;
+    setBusy(true);
+    try {
+      const result = await requestJson(`/api/products/${product.id}/keywords/classification-runs/${latestBulkRun.id}/retry-failed`, { method: "POST", body: {} });
+      notify(`已启动失败项重试任务：${result.run.total_count} 条。`);
+      await load();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
+  };
+  const cancelBulkRun = async () => {
+    if (busy || !activeBulkRun?.id) return;
+    setBusy(true);
+    try {
+      await requestJson(`/api/products/${product.id}/keywords/classification-runs/${activeBulkRun.id}/cancel`, { method: "POST", body: {} });
+      notify("已请求取消；当前批次完成后不会继续启动后续批次。");
+      await load();
+    } catch (requestError) { notify(requestError.message); } finally { setBusy(false); }
   };
   const remove = async () => {
     if (!deleteRow) return;
@@ -432,10 +602,22 @@ export default function KeywordWorkbench({
             <Settings2 size={16} />
             分析上下文
           </button>
-          <button className="secondary" onClick={() => setImportOpen(true)}>
+          <button className="secondary" onClick={() => { setImportSource(""); setImportOpen(true); }}>
             <FileUp size={16} />
-            导入 CSV
+            导入关键词数据
           </button>
+          <button className="secondary" onClick={() => setImportHistoryOpen(true)}>
+            <History size={16} />
+            导入历史
+          </button>
+          <button className="secondary" onClick={() => setExplanationOpen(true)} disabled={busy || Boolean(activeExplanationRun)}>
+            <Bot size={16} />
+            {activeExplanationRun ? "正在生成解释" : "生成重点词与否定词解释"}
+          </button>
+          <select aria-label="关键词市场视图" value={viewMode} onChange={changeViewMode}>
+            <option value="compact">简洁视图</option>
+            <option value="complete">完整视图</option>
+          </select>
           <button className="primary" onClick={() => onCreate?.("keyword")}>
             <Plus size={16} />
             新增关键词
@@ -447,27 +629,7 @@ export default function KeywordWorkbench({
           当前产品为卡牌展示架，检测到腰靠类历史词。它们仅标为疑似不匹配数据；可勾选后手动删除，系统不会自动清理。
         </div>
       )}
-      <div className="keyword-summary-grid">
-        {[
-          ["total", "关键词总数"],
-          ["unclassified", "未分析"],
-          ["pending", "待审核"],
-          ["accepted", "已接受"],
-          ["modified", "人工修改"],
-          ["rejected", "已驳回"],
-          ["low", "低置信度"],
-          ["negative", "否定候选"],
-        ].map(([key, label]) => (
-          <button
-            key={key}
-            className="keyword-summary-card"
-            onClick={() => applyMetric(key)}
-          >
-            <span>{label}</span>
-            <b>{metrics[key]}</b>
-          </button>
-        ))}
-      </div>
+      <KeywordSummaryCards metrics={metrics} onSelect={applyMetric}/>
       <section className="keyword-context-summary">
         <div>
           <b>产品关键词分析上下文</b>
@@ -475,94 +637,33 @@ export default function KeywordWorkbench({
             {workbench.contextComplete ? "已完整" : "待完善"}
           </span>
           <small>
-            {workbench.context.standard_name || "未填写产品标准名称"} ·{" "}
-            {workbench.context.product_form || "未填写产品形态"}
+            {keywordContext.standard_name || "未填写产品标准名称"} ·{" "}
+            {keywordContext.product_form || "未填写产品形态"}
           </small>
         </div>
         <button className="table-edit" onClick={() => setContextOpen(true)}>
           配置上下文
         </button>
       </section>
-      <section className="keyword-filter-toolbar">
-        <label>
-          <Search size={16} />
-          <input
-            value={filters.query}
-            onChange={(event) => updateFilter("query", event.target.value)}
-            placeholder="搜索关键词"
-          />
-        </label>
-        <select
-          value={filters.primary}
-          onChange={(event) => updateFilter("primary", event.target.value)}
-        >
-          <option value="">主分类</option>
-          {selectOptions(PRIMARY_CATEGORY_LABELS)}
-        </select>
-        <select
-          value={filters.review}
-          onChange={(event) => updateFilter("review", event.target.value)}
-        >
-          <option value="">审核状态</option>
-          {selectOptions(REVIEW_LABELS)}
-        </select>
-        <select
-          value={filters.confidence}
-          onChange={(event) => updateFilter("confidence", event.target.value)}
-        >
-          <option value="">AI 置信度</option>
-          <option value="high">高（≥90%）</option>
-          <option value="middle">中（75–89%）</option>
-          <option value="low">低（&lt;75%）</option>
-        </select>
-        <select
-          value={filters.tier}
-          onChange={(event) => updateFilter("tier", event.target.value)}
-        >
-          <option value="">搜索量档位</option>
-          {["S", "A", "B", "C", "D", "unknown"].map((item) => (
-            <option key={item}>{item}</option>
-          ))}
-        </select>
-        <select
-          value={filters.ad}
-          onChange={(event) => updateFilter("ad", event.target.value)}
-        >
-          <option value="">广告状态</option>
-          {[...new Set(rows.map((row) => row.ad_status).filter(Boolean))].map(
-            (item) => (
-              <option key={item}>{item}</option>
-            ),
+      {(activeBulkRun || ["partial_failed", "failed"].includes(latestBulkRun?.status)) && (
+        <section className="keyword-context-summary">
+          <div>
+            <b>{activeBulkRun ? "批量分析正在执行" : "批量分析存在失败项"}</b>
+            <small>
+              {activeBulkRun
+                ? `正在分析 ${activeBulkRun.processed_count || 0} / ${activeBulkRun.total_count} · 当前批次 ${activeBulkRun.current_batch || 1} / ${activeBulkRun.total_batches || 1} · 成功 ${activeBulkRun.success_count || 0} · 失败 ${activeBulkRun.failed_count || 0}`
+                : `任务 #${latestBulkRun.id} · 成功 ${latestBulkRun.success_count || 0} · 失败 ${latestBulkRun.failed_count || 0}，可仅重试失败项。`}
+            </small>
+          </div>
+          {activeBulkRun ? (
+            <button className="table-edit" disabled={busy} onClick={cancelBulkRun}>取消后续批次</button>
+          ) : (
+            <button className="table-edit" disabled={busy || !latestBulkRun?.failed_count} onClick={retryFailedRun}>仅重试失败项</button>
           )}
-        </select>
-        <select
-          value={filters.classified}
-          onChange={(event) => updateFilter("classified", event.target.value)}
-        >
-          <option value="">分类状态</option>
-          <option value="yes">已有当前分类</option>
-          <option value="no">未分析</option>
-        </select>
-        <select value={sort} onChange={(event) => setSort(event.target.value)}>
-          <option value="priority">按研究优先级</option>
-          <option value="volume">按搜索量</option>
-          <option value="confidence">按置信度</option>
-          <option value="keyword">按关键词</option>
-        </select>
-        <button
-          className="secondary keyword-clear-filter"
-          onClick={() => {
-            setFilters(initialFilters);
-            setSelected(new Set());
-          }}
-        >
-          <FilterX size={15} />
-          清空
-        </button>
-        <span>
-          {filtered.length} / {rows.length} 条
-        </span>
-      </section>
+        </section>
+      )}
+      {(activeExplanationRun || ["partial_failed", "failed"].includes(workbench?.latestExplanationRun?.status)) && <section className="keyword-context-summary"><div><b>{activeExplanationRun ? "二次解释正在生成" : "二次解释存在失败项"}</b><small>{activeExplanationRun ? `正在生成 ${activeExplanationRun.processed_count || 0} / ${activeExplanationRun.total_count} · 当前批次 ${activeExplanationRun.current_batch || 1} / ${activeExplanationRun.total_batches || 1} · 成功 ${activeExplanationRun.success_count || 0} · 失败 ${activeExplanationRun.failed_count || 0}` : `任务 #${workbench.latestExplanationRun.id} · 成功 ${workbench.latestExplanationRun.success_count || 0} · 失败 ${workbench.latestExplanationRun.failed_count || 0}`}</small></div><button className="table-edit" disabled={busy} onClick={activeExplanationRun ? () => setExplanationOpen(true) : retryExplanationRun}>{activeExplanationRun ? "查看进度" : "仅重试失败项"}</button></section>}
+      <KeywordFilterBar filters={filters} sort={sort} rows={rows} total={rows.length} filteredCount={filtered.length} initialFilters={initialFilters} onChange={(next) => { setFilters(next); setSelected(new Set()); }} onSortChange={setSort} onQuickSelection={applyQuickSelection} onClear={() => { setFilters(initialFilters); setSelected(new Set()); }} />
       {selectedRows.length ? (
         <section className="keyword-bulk-actions">
           <b>已选择 {selectedRows.length} 条</b>
@@ -573,8 +674,23 @@ export default function KeywordWorkbench({
             <Bot size={16} />
             分析所选
           </button>
+          <button
+            className="secondary"
+            disabled={busy || Boolean(activeBulkRun) || !unclassifiedRows.length}
+            onClick={startAllUnclassified}
+          >
+            分析全部未分类（{unclassifiedRows.length}）
+          </button>
           <button className="secondary" disabled={busy} onClick={bulkAccept}>
             接受待审核
+          </button>
+          <button className="secondary" disabled={busy} onClick={() => recalculateScores(selectedRows, "所选")}>
+            <RefreshCw size={16} />
+            重算所选评分
+          </button>
+          <button className="secondary" disabled={busy} onClick={() => downloadCsv(selectedRows)}>
+            <Download size={16} />
+            导出所选
           </button>
           <select
             value={batchValue.primary}
@@ -651,13 +767,12 @@ export default function KeywordWorkbench({
             分析当前筛选结果
           </button>
           <button
-            className="secondary"
-            disabled={!metrics.unclassified}
-            onClick={() =>
-              setAnalyzeRows(rows.filter((row) => !row.classification))
-            }
+            className="primary"
+            disabled={busy || Boolean(activeBulkRun) || !unclassifiedRows.length}
+            onClick={startAllUnclassified}
           >
-            分析全部未分类
+            <Bot size={16} />
+            分析全部未分类（{unclassifiedRows.length}）
           </button>
           <button
             className="secondary"
@@ -678,14 +793,34 @@ export default function KeywordWorkbench({
             <History size={16} />
             运行历史
           </button>
+          <button className="secondary" disabled={busy || !filtered.length} onClick={() => recalculateScores(filtered, "当前筛选")}>
+            <RefreshCw size={16} />
+            重算当前筛选评分
+          </button>
           <button className="secondary" onClick={() => downloadCsv(filtered)}>
             <Download size={16} />
             导出当前结果
           </button>
         </section>
       )}
-      <div className="keyword-table-shell">
-        <table className="keyword-analysis-table">
+      <div
+        className={`keyword-table-shell ${isTableDragging ? "is-dragging" : ""}`}
+        title="按住表格空白处左右拖动，可快速查看冻结列右侧字段"
+        onPointerDown={startTableDrag}
+        onPointerMove={moveTableDrag}
+        onPointerUp={endTableDrag}
+        onPointerCancel={endTableDrag}
+        onClickCapture={(event) => {
+          if (suppressTableClickRef.current) { event.preventDefault(); event.stopPropagation(); }
+        }}
+      >
+        <table className={`keyword-analysis-table ${viewMode === "complete" ? "is-complete" : "is-compact"}`}>
+          <colgroup>
+            <col className="keyword-col-select" /><col className="keyword-col-keyword" /><col className="keyword-col-translation" />
+            <col className="keyword-col-metric" /><col className="keyword-col-metric" /><col className="keyword-col-metric" /><col className="keyword-col-competitor" /><col className="keyword-col-rank" />
+            {viewMode === "complete" && <><col className="keyword-col-small" /><col className="keyword-col-small" /></>}
+            <col className="keyword-col-priority" /><col className="keyword-col-category" /><col className="keyword-col-small" /><col className="keyword-col-fit" /><col className="keyword-col-category" /><col className="keyword-col-small" /><col className="keyword-col-explanation" /><col className="keyword-col-category" /><col className="keyword-col-fit" /><col className="keyword-col-action" />
+          </colgroup>
           <thead>
             <tr>
               <th>
@@ -698,16 +833,21 @@ export default function KeywordWorkbench({
                   onChange={selectVisible}
                 />
               </th>
-              <th>关键词</th>
-              <th>中文释义</th>
-              <th><HeaderHint label="搜索量" onShow={showHeaderHint("搜索量", fieldHints.searchVolume)} onHide={() => setActiveHeaderHint(null)} /></th>
-              <th><HeaderHint label="档位" onShow={showHeaderHint("档位", fieldHints.volumeTier)} onHide={() => setActiveHeaderHint(null)} /></th>
-              <th><HeaderHint label="竞争 / CPC" onShow={showHeaderHint("竞争 / CPC", fieldHints.competitionCpc)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th className="keyword-sticky-keyword">英文关键词</th>
+              <th className="keyword-sticky-translation">中文释义</th>
+              <th><HeaderHint label="月搜索量" onShow={showHeaderHint("月搜索量", fieldHints.searchVolume)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="搜索购买率" onShow={showHeaderHint("搜索购买率", fieldHints.purchaseRate)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="市场机会分" onShow={showHeaderHint("市场机会分", fieldHints.marketOpportunity)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="竞品验证" onShow={showHeaderHint("竞品验证", fieldHints.competitorValidation)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="自然 / 广告排名" onShow={showHeaderHint("自然 / 广告排名", fieldHints.ranks)} onHide={() => setActiveHeaderHint(null)} /></th>
+              {viewMode === "complete" && <><th><HeaderHint label="PPC" onShow={showHeaderHint("PPC", fieldHints.ppc)} onHide={() => setActiveHeaderHint(null)} /></th><th><HeaderHint label="需供比" onShow={showHeaderHint("需供比", fieldHints.demandSupply)} onHide={() => setActiveHeaderHint(null)} /></th></>}
+              <th><HeaderHint label="最终优先级" onShow={showHeaderHint("最终优先级", fieldHints.finalPriority)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="AI 主分类" onShow={showHeaderHint("AI 主分类", fieldHints.primaryCategory)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="R / I" onShow={showHeaderHint("R / I", fieldHints.relevanceIntent)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="适配 / 角色" onShow={showHeaderHint("适配 / 角色", fitRoleHint)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="否定建议" onShow={showHeaderHint("否定建议", fieldHints.negative)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th><HeaderHint label="置信度" onShow={showHeaderHint("置信度", fieldHints.confidence)} onHide={() => setActiveHeaderHint(null)} /></th>
+              <th><HeaderHint label="决策解释" onShow={showHeaderHint("决策解释", fieldHints.explanation)} onHide={() => setActiveHeaderHint(null)} /></th>
               <th>审核状态</th>
               <th>广告 / 布局</th>
               <th>操作</th>
@@ -726,21 +866,20 @@ export default function KeywordWorkbench({
                         onChange={() => toggle(row.id)}
                       />
                     </td>
-                    <td title={row.keyword}>
+                    <td className="keyword-sticky-keyword" title={row.keyword}>
                       <b>{row.keyword}</b>
                       <small>
-                        优先级 {number(row.research_priority_score)}
+                        语义分 {number(row.semantic_priority_score)}
                       </small>
                     </td>
-                    <td>{c?.ai_translation_zh || "—"}</td>
-                    <td>{number(row.search_volume)}</td>
-                    <td>{text(row.search_volume_tier)}</td>
-                    <td>
-                      {text(row.competition)} /{" "}
-                      {row.suggested_cpc
-                        ? `$${number(row.suggested_cpc, 2)}`
-                        : "—"}
-                    </td>
+                    <td className="keyword-sticky-translation">{c?.ai_translation_zh || "—"}</td>
+                    <td>{number(row.market?.monthly_search_volume ?? row.search_volume)}</td>
+                    <td>{percent(row.market?.search_to_purchase_rate)}</td>
+                    <td>{number(row.market_opportunity_score)}</td>
+                    <td><b>{number(row.competitor_validation_score)}</b><small>{row.competitorCount ? `${row.competitorCount} 个 ASIN` : "缺少验证数据"}</small></td>
+                    <td><span>{rank(row.primaryCompetitor?.asin_organic_rank, row.primaryCompetitor?.asin_organic_rank_status)}</span><small>{rank(row.primaryCompetitor?.asin_ad_rank, row.primaryCompetitor?.asin_ad_rank_status)}</small></td>
+                    {viewMode === "complete" && <><td>{row.market?.ppc_phrase_bid === null || row.market?.ppc_phrase_bid === undefined ? "—" : `$${number(row.market.ppc_phrase_bid, 2)}`}</td><td>{number(row.market?.demand_supply_ratio, 2)}</td></>}
+                    <td><b>{number(row.final_research_priority_score ?? row.research_priority_score)}</b><small>{text(row.score_explanation?.final?.formula)}</small></td>
                     <td>
                       {badge(
                         "category",
@@ -772,6 +911,9 @@ export default function KeywordWorkbench({
                       {badge("negative", c?.ai_negative_level, NEGATIVE_LABELS)}
                     </td>
                     <td>{c ? confidence(c.ai_confidence) : "—"}</td>
+                    <td onClick={(event) => event.stopPropagation()}>
+                      <KeywordDecisionExplanationBadge row={row} onOpenDrawer={() => setReviewRow(row)} />
+                    </td>
                     <td>
                       {c ? (
                         <>
@@ -809,7 +951,7 @@ export default function KeywordWorkbench({
               })
             ) : (
               <tr>
-                <td colSpan="14">
+                <td colSpan={viewMode === "complete" ? "20" : "18"}>
                   <div className="keyword-empty-state">
                     <Search size={26} />
                     <p>没有符合当前筛选条件的关键词。</p>
@@ -833,17 +975,29 @@ export default function KeywordWorkbench({
       {contextOpen && (
         <KeywordContextPanel
           productId={product.id}
-          context={workbench.context}
+          context={keywordContext}
           notify={notify}
           onClose={() => setContextOpen(false)}
           onSaved={() => afterMutation()}
         />
       )}{" "}
-      {importOpen && (
+      {explanationOpen && <DecisionExplanationDialog productId={product.id} selectedIds={[...selected]} notify={notify} onClose={() => setExplanationOpen(false)} onStarted={() => load()} />} {" "}
+      {importOpen && !importSource && (
+        <KeywordImportSourceModal onClose={() => setImportOpen(false)} onChoose={setImportSource} />
+      )}{" "}
+      {importOpen && importSource === "csv" && (
         <KeywordImportModal
           productId={product.id}
           notify={notify}
-          onClose={() => setImportOpen(false)}
+          onClose={() => { setImportOpen(false); setImportSource(""); }}
+          onImported={async () => { await afterMutation(); setImportOpen(false); setImportSource(""); }}
+        />
+      )}{" "}
+      {importOpen && importSource === "seller_sprite" && (
+        <SellerSpriteImportModal
+          productId={product.id}
+          notify={notify}
+          onClose={() => { setImportOpen(false); setImportSource(""); }}
           onImported={afterMutation}
         />
       )}{" "}
@@ -853,6 +1007,13 @@ export default function KeywordWorkbench({
           runs={workbench.recentRuns}
           notify={notify}
           onClose={() => setHistoryOpen(false)}
+        />
+      )}{" "}
+      {importHistoryOpen && (
+        <KeywordImportHistory
+          productId={product.id}
+          notify={notify}
+          onClose={() => setImportHistoryOpen(false)}
         />
       )}{" "}
       {analyzeRows && (

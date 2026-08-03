@@ -7,7 +7,7 @@ import {
   PRIMARY_CATEGORY_LABELS,
   PRODUCT_FIT_LABELS,
 } from "./keywordConstants";
-import { confidence, dateTime, number, text } from "./keywordUtils";
+import { confidence, dateTime, humanizeDecisionText, number, percent, rank, text } from "./keywordUtils";
 
 const options = (items) =>
   Object.entries(items).map(([value, label]) => (
@@ -98,6 +98,7 @@ export default function KeywordReviewDrawer({
       "已驳回该 AI 建议，关键词广告状态未改变。",
     );
   };
+  const explanation = row.decision_explanation;
   return (
     <div
       className="keyword-overlay keyword-drawer-overlay"
@@ -152,6 +153,46 @@ export default function KeywordReviewDrawer({
                 </dd>
               </div>
             </dl>
+          </section>
+          {explanation && (
+            <section className="keyword-review-section">
+              <h3>二次 AI 决策解释</h3>
+              <p className="keyword-ai-reason">AI 解释仅供人工审核，不会自动创建否定词或修改广告。</p>
+              <dl className="keyword-definition-grid">
+                <div><dt>解释类型</dt><dd>{row.decision_explanation_type === "priority" ? "重点词" : row.decision_explanation_type === "negative" ? "否定词" : "冲突待审"}</dd></div>
+                <div><dt>置信度 / 生成时间</dt><dd>{confidence(explanation.confidence)} / {dateTime(explanation.generated_at)}</dd></div>
+                <div><dt>入选 / 否定总结</dt><dd>{humanizeDecisionText(explanation.summary)}</dd></div>
+                <div><dt>语义理由</dt><dd>{humanizeDecisionText(explanation.semantic_reason)}</dd></div>
+                <div><dt>市场理由</dt><dd>{humanizeDecisionText(explanation.market_reason) || "—"}</dd></div>
+                <div><dt>竞品理由</dt><dd>{humanizeDecisionText(explanation.competitor_reason) || "—"}</dd></div>
+                <div><dt>风险提示</dt><dd>{humanizeDecisionText(explanation.risk_note) || "—"}</dd></div>
+                {row.decision_explanation_type !== "priority" && <>
+                  <div><dt>不匹配类型</dt><dd>{humanizeDecisionText(explanation.mismatch_type) || "—"}</dd></div>
+                  <div><dt>用户真实意图</dt><dd>{humanizeDecisionText(explanation.actual_search_intent) || "—"}</dd></div>
+                  <div><dt>建议否定方式 / 误伤风险</dt><dd>{humanizeDecisionText(explanation.negative_match_recommendation) || "—"} / {humanizeDecisionText(explanation.false_negative_risk) || "—"}</dd></div>
+                </>}
+                <div><dt>推荐用途</dt><dd>{humanizeDecisionText(explanation.recommended_usage) || "—"}</dd></div>
+                <div><dt>推荐动作</dt><dd>{humanizeDecisionText(explanation.recommended_action)}</dd></div>
+              </dl>
+              {explanation.is_stale && <p className="keyword-metadata">解释已过期，建议重新生成。</p>}
+            </section>
+          )}
+          <section className="keyword-review-section">
+            <h3>市场情报与评分</h3>
+            <dl className="keyword-definition-grid">
+              <div><dt>市场需求</dt><dd>月搜索量 {number(row.market?.monthly_search_volume)} · 购买率 {percent(row.market?.search_to_purchase_rate)}</dd></div>
+              <div><dt>市场竞争</dt><dd>商品数 {number(row.market?.product_count)} · PPC {row.market?.ppc_phrase_bid === null || row.market?.ppc_phrase_bid === undefined ? "—" : `$${number(row.market.ppc_phrase_bid, 2)}`}</dd></div>
+              <div><dt>市场集中度</dt><dd>Top3 点击 {percent(row.market?.top3_click_share)} · 转化 {percent(row.market?.top3_conversion_share)}</dd></div>
+              <div><dt>数据质量 / 更新</dt><dd>{text(row.data_quality?.market)} / {row.market?.period_end || "—"}</dd></div>
+              <div><dt>语义优先分</dt><dd>{number(row.semantic_priority_score)}</dd></div>
+              <div><dt>市场机会分</dt><dd>{number(row.market_opportunity_score)}</dd></div>
+              <div><dt>竞品验证分</dt><dd>{number(row.competitor_validation_score)}</dd></div>
+              <div><dt>最终研究优先级</dt><dd>{number(row.final_research_priority_score ?? row.research_priority_score)}</dd></div>
+            </dl>
+            <p className="keyword-ai-reason">{row.score_explanation?.market?.message || "市场机会分基于最新有效市场快照计算。"}<br />{row.score_explanation?.competitor?.message || `竞品验证已汇总 ${row.competitorCount || 0} 个来源 ASIN。`}</p>
+            <p className="keyword-ai-reason">市场说明：{classification?.ai_market_note || "—"}</p>
+            <h4>多个竞品 ASIN 表现</h4>
+            {row.competitors?.length ? <div className="keyword-competitor-list">{row.competitors.map((item) => <article key={`${item.source_asin}-${item.id}`}><b>{item.source_asin}</b><span>流量 {percent(item.asin_traffic_share)} · 自然 {rank(item.asin_organic_rank, item.asin_organic_rank_status)} · 广告 {rank(item.asin_ad_rank, item.asin_ad_rank_status)}</span></article>)}</div> : <p className="keyword-metadata">缺少竞品 ASIN 快照。</p>}
           </section>
           {classification ? (
             <>

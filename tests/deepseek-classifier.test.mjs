@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ClassifierConfigurationError, getKeywordClassifierConfig } from "../server/keywords/classifier-config.mjs";
 import { createKeywordClassifier } from "../server/keywords/classifier-provider.mjs";
-import { DeepSeekClassifierError, DeepSeekKeywordClassifier } from "../server/keywords/deepseek-classifier.mjs";
+import { buildDeepSeekPromptInput, DeepSeekClassifierError, DeepSeekKeywordClassifier } from "../server/keywords/deepseek-classifier.mjs";
 
 const keywords = [{ id: 1, keyword: "card display stand" }, { id: 2, keyword: "card storage box" }];
 const product = { id: 7, name: "卡牌展示架", category: "Display Stands" };
 const context = { standard_name: "Trading card display stand", product_form: "Desktop acrylic stand", core_functions: ["display cards"], unsupported_functions: ["storage"] };
 const roots = { product: ["card display stand"], object: ["card"], material: [], color: [], structure: [], quantity: [], size: [], scenario: [], audience: [], function: ["display"], brand: [] };
-const item = (keyword, changes = {}) => ({ keyword_id: keyword.id, keyword: keyword.keyword, translation_zh: "卡牌展示架", primary_category: "core_exact", subcategories: ["product", "display"], relevance_level: 5, purchase_intent_level: 5, product_fit: "exact", ad_role: "core_conversion", negative_level: "none", roots, confidence: 0.95, review_required: false, reason: "关键词直接指向当前卡牌展示架。", ...changes });
+const item = (keyword, changes = {}) => ({ keyword_id: keyword.id, keyword: keyword.keyword, translation_zh: "卡牌展示架", primary_category: "core_exact", subcategories: ["product", "display"], relevance_level: 5, purchase_intent_level: 5, product_fit: "exact", ad_role: "core_conversion", negative_level: "none", roots, confidence: 0.95, review_required: false, reason: "关键词直接指向当前卡牌展示架。", market_note: "市场数据仅用于人工评估。", ...changes });
 const config = (overrides = {}) => ({ ...getKeywordClassifierConfig({ KEYWORD_CLASSIFIER_PROVIDER: "deepseek", DEEPSEEK_API_KEY: "test-secret-key", DEEPSEEK_MAX_RETRIES: "0" }), ...overrides });
 const response = (content, extra = {}) => ({ choices: [{ finish_reason: "stop", message: { content } }], usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 }, _request_id: "req-test", ...extra });
 const classifierFor = (steps, overrides = {}) => {
@@ -23,12 +23,35 @@ test("DeepSeek 分类器解析合法 JSON 并仅读取 content", async () => {
   assert.equal(result.items.length, 2); assert.equal(result.invalid.length, 0); assert.equal(result.items[0].translationZh, "卡牌展示架"); assert.equal(result.usage.totalTokens, 20); assert.equal(result.requestId, "req-test");
 });
 
+test("DeepSeek 单次请求硬性限制为 40 个关键词", async () => {
+  const testCase = classifierFor([response(JSON.stringify({ items: [] }))]);
+  const oversized = Array.from({ length: 41 }, (_, index) => ({ id: index + 1, keyword: `keyword ${index + 1}` }));
+  await assert.rejects(() => testCase.classifier.classifyKeywords({ product, context, keywords: oversized }), (error) => error instanceof DeepSeekClassifierError && error.code === "deepseek_batch_too_large");
+  assert.equal(testCase.calls(), 0);
+});
+
 test("DeepSeek 中文释义缺失或超长不会阻断分类保存", async () => {
   const tooLong = "卡".repeat(81);
   const testCase = classifierFor([response(JSON.stringify({ items: [item(keywords[0], { translation_zh: undefined }), item(keywords[1], { translation_zh: tooLong })] }))]);
   const result = await testCase.classifier.classifyKeywords({ product, context, keywords });
   assert.equal(result.items.length, 2); assert.equal(result.invalid.length, 0);
   assert.deepEqual(result.items.map((entry) => entry.translationZh), ["", ""]);
+});
+
+test("DeepSeek 市场说明需要是受限字符串，且输入只包含精简市场摘要", async () => {
+  const valid = classifierFor([response(JSON.stringify({ items: [item(keywords[0], { market_note: "月搜索量为 4,151。" })] }))]);
+  const result = await valid.classifier.classifyKeywords({ product, context, keywords: [keywords[0]] });
+  assert.equal(result.items[0].marketNote, "月搜索量为 4,151。");
+  const tooLong = classifierFor([response(JSON.stringify({ items: [item(keywords[0], { market_note: "市".repeat(241) })] }))]);
+  const invalid = await tooLong.classifier.classifyKeywords({ product, context, keywords: [keywords[0]] });
+  assert.equal(invalid.items.length, 0);
+
+  const input = buildDeepSeekPromptInput({ product, context, keywords: [{ ...keywords[0], market_metrics: { monthly_search_volume: 4151, ppc_phrase_bid: 1.2 }, competitor_visibility: { source_asin: "B0GL1XGNQM", organic_rank: 4, organic_rank_status: "ranked" }, deterministic_scores: { market_opportunity_score: 72 }, data_freshness: { source: "seller_sprite", period_end: "2026-07-26" }, raw_row_json: { top10_asins_json: ["B0GL1XGNQM"] }, authorization: "should-never-send" }] });
+  const serialized = JSON.stringify(input);
+  assert.ok(serialized.includes("monthly_search_volume"));
+  assert.equal(serialized.includes("top10_asins_json"), false);
+  assert.equal(serialized.includes("should-never-send"), false);
+  assert.equal(serialized.includes("DEEPSEEK_API_KEY"), false);
 });
 
 test("DeepSeek 缺失空词根时补全为空数组，但仍拒绝未知词根", async () => {

@@ -11,8 +11,10 @@ import ProductWorkspace from "./features/products/ProductWorkspace";
 import SystemSettingsPanel from "./features/settings/SystemSettingsPanel";
 import TaskReviewCenter from "./features/tasks/TaskReviewCenter";
 import { requestJson } from "./lib/http";
+import { useToast } from "./components/Toast";
+import { useUrlState } from "./lib/urlState";
 
-const emptyData = { products: [], tasks: [], decisions: [], selectionProjects: [], teamMembers: [], systemSettings: [], latestImportBatches: [] };
+const emptyData = { products: [], tasks: [], decisions: [], selectionProjects: [], teamMembers: [], systemSettings: [], latestImportBatches: [], currentMember: null };
 const stages = ["选品中", "已立项", "开发中", "待上架", "销售中"];
 const numericFields = new Set(["target_price", "target_margin", "target_sales", "target_cost", "cost_ceiling", "due_days", "required", "search_volume", "suggested_cpc", "relevance", "organic_rank"]);
 
@@ -69,6 +71,7 @@ const fields = {
     { name: "due_days", label: "默认时限（天）", type: "number" }, { name: "required", label: "是否必填", options: [{ value: 1, label: "必填" }, { value: 0, label: "可选" }] },
     { name: "status", label: "状态", options: ["待完成", "已完成", "不适用"] }, { name: "evidence_note", label: "凭证说明", type: "textarea" },
   ],
+  gateCompletion: [{ name: "evidence_note", label: "凭证说明", type: "textarea", required: true, placeholder: "说明已完成的证据、链接或核验结论" }],
   keyword: [
     { name: "keyword", label: "英文关键词", required: true, wide: true }, { name: "marketplace", label: "站点" },
     { name: "search_volume", label: "搜索量", type: "number" }, { name: "competition", label: "竞争度" },
@@ -89,6 +92,8 @@ function normalizeBody(body) {
 }
 
 export function App() {
+  const { notify } = useToast();
+  const [urlState, setUrlState] = useUrlState({ view: "home", product: "", tab: "", scope: "" });
   const [data, setData] = useState(emptyData);
   const [menu, setMenu] = useState("决策首页");
   const [collapsed, setCollapsed] = useState(false);
@@ -99,27 +104,33 @@ export function App() {
   const [classifier, setClassifier] = useState(null);
   const [modal, setModal] = useState(null);
   const [confirm, setConfirm] = useState(null);
-  const [notice, setNotice] = useState("");
 
   const loadOverview = useCallback(async (productId) => {
     if (!productId) return setOverview(null);
     try { setOverview(await requestJson(`/api/products/${productId}/decision-overview`)); }
-    catch (error) { setNotice(error.message); }
+    catch (error) { notify(error.message, { type: "error" }); }
   }, []);
   const load = useCallback(async () => {
     try {
       const next = await requestJson("/api/bootstrap");
       setData(next);
-      setActiveProductId((current) => current && next.products.some((product) => product.id === current) ? current : next.activeProduct?.id || next.products[0]?.id || null);
-    } catch (error) { setNotice(error.message); }
-  }, []);
+      const urlProductId = Number(urlState.product);
+      setActiveProductId((current) => current && next.products.some((product) => product.id === current) ? current : next.products.some((product) => product.id === urlProductId) ? urlProductId : next.activeProduct?.id || next.products[0]?.id || null);
+    } catch (error) { notify(error.message, { type: "error" }); }
+  }, [notify, urlState.product]);
   useEffect(() => { load(); requestJson("/api/keyword-classifier").then((result) => setClassifier(result.classifier)).catch(() => {}); }, [load]);
   useEffect(() => { if (activeProductId) loadOverview(activeProductId); }, [activeProductId, loadOverview]);
 
+  useEffect(() => {
+    const productId = Number(urlState.product);
+    if (urlState.view === "product" && data.products.some((item) => item.id === productId)) {
+      setActiveProductId(productId); setTab(urlState.tab || "概览"); setWorkspaceOpen(true);
+    } else if (urlState.view === "tasks") { setWorkspaceOpen(false); setMenu("任务与复盘"); }
+    else if (urlState.view === "imports") { setWorkspaceOpen(false); setMenu("数据接入"); }
+  }, [data.products, urlState]);
   const product = useMemo(() => data.products.find((item) => item.id === activeProductId) || data.products[0], [data.products, activeProductId]);
   const refreshAll = async () => { await load(); if (activeProductId) await loadOverview(activeProductId); };
-  const notify = (message) => { setNotice(message); };
-  const openProduct = (id, targetTab = "概览") => { setActiveProductId(id); setTab(targetTab); setWorkspaceOpen(true); };
+  const openProduct = (id, targetTab = "概览") => { setActiveProductId(id); setTab(targetTab); setWorkspaceOpen(true); setUrlState({ view: "product", product: id, tab: targetTab, scope: "" }, { pathname: `/products/${id}` }); };
   const openEntity = (kind, record = {}, defaults = {}) => setModal({ kind, record: { ...defaults, ...record } });
   const entityConfig = modal && fields[modal.kind];
 
@@ -128,7 +139,10 @@ export function App() {
     const record = modal.record || {};
     const productId = overview?.product?.id || activeProductId;
     try {
-      if (modal.kind === "product") {
+      if (modal.kind === "gateCompletion") {
+        await requestJson(`/api/records/stageGates/${record.id}`, { method: "PATCH", body: { status: "已完成", evidence_note: body.evidence_note } });
+        setModal(null); notify("关卡已确认完成。", { type: "success" }); await loadOverview(activeProductId); return;
+      } else if (modal.kind === "product") {
         if (record.id) await requestJson(`/api/products/${record.id}`, { method: "PATCH", body });
         else await requestJson("/api/products", { method: "POST", body });
       } else if (modal.kind === "task") {
@@ -149,8 +163,8 @@ export function App() {
         };
         await requestJson(record.id ? `/api/records/${resource}/${record.id}` : `/api/records/${resource}`, { method: record.id ? "PATCH" : "POST", body: payload });
       }
-      setModal(null); notify("已保存到本地数据库。"); await refreshAll();
-    } catch (error) { notify(error.message); }
+      setModal(null); notify("已保存到本地数据库。", { type: "success" }); await refreshAll();
+    } catch (error) { notify(error.message, { type: "error" }); }
   };
 
   const deleteEntity = (kind, record) => setConfirm({
@@ -176,33 +190,34 @@ export function App() {
           await refreshAll();
         }
       }
-      catch (error) { notify(error.message); }
+      catch (error) { notify(error.message, { type: "error" }); }
     },
   });
-  const saveSettings = async (settings) => { try { await requestJson("/api/settings", { method: "PUT", body: { settings } }); notify("设置已保存。"); await load(); } catch (error) { notify(error.message); } };
-  const updateGate = async (gate, status) => { try { await requestJson(`/api/records/stageGates/${gate.id}`, { method: "PATCH", body: { status } }); notify(status === "已完成" ? "关卡已快速确认完成。" : "关卡已恢复为待完成。"); await loadOverview(activeProductId); } catch (error) { notify(error.message); } };
-  const transition = async (stage) => { try { await requestJson(`/api/products/${activeProductId}/stage-transition`, { method: "POST", body: { stage } }); notify(`已进入“${stage}”。`); await refreshAll(); } catch (error) { notify(error.message); } };
-  const rollbackStage = async (stage) => { try { await requestJson(`/api/products/${activeProductId}/stage-rollback`, { method: "POST", body: { stage, editor: product.owner } }); notify(`已回退至“${stage}”。`); await refreshAll(); } catch (error) { notify(error.message); } };
-  const rollbackHistory = async (historyId) => { try { await requestJson(`/api/products/${activeProductId}/history/${historyId}/rollback`, { method: "POST", body: { editor: product.owner } }); notify("字段已回滚并写入审计历史。"); await refreshAll(); } catch (error) { notify(error.message); } };
+  const saveSettings = async (settings) => { try { await requestJson("/api/settings", { method: "PUT", body: { settings } }); notify("设置已保存。", { type: "success" }); await load(); } catch (error) { notify(error.message, { type: "error" }); } };
+  const updateGate = async (gate, status) => { try { await requestJson(`/api/records/stageGates/${gate.id}`, { method: "PATCH", body: { status } }); notify(status === "已完成" ? "关卡已快速确认完成。" : "关卡已恢复为待完成。", { type: "success" }); await loadOverview(activeProductId); } catch (error) { notify(error.message, { type: "error" }); } };
+  const completeGate = (gate) => Number(gate.required) === 1 ? setModal({ kind: "gateCompletion", record: { id: gate.id, evidence_note: gate.evidence_note || "" } }) : updateGate(gate, "已完成");
+  const transition = async (stage) => { try { await requestJson(`/api/products/${activeProductId}/stage-transition`, { method: "POST", body: { stage } }); notify(`已进入“${stage}”。`, { type: "success" }); await refreshAll(); } catch (error) { notify(error.message, { type: "error" }); } };
+  const rollbackStage = async (stage) => { try { await requestJson(`/api/products/${activeProductId}/stage-rollback`, { method: "POST", body: { stage, editor: product.owner } }); notify(`已回退至“${stage}”。`, { type: "success" }); await refreshAll(); } catch (error) { notify(error.message, { type: "error" }); } };
+  const rollbackHistory = async (historyId) => { try { await requestJson(`/api/products/${activeProductId}/history/${historyId}/rollback`, { method: "POST", body: { editor: product.owner } }); notify("字段已回滚并写入审计历史。", { type: "success" }); await refreshAll(); } catch (error) { notify(error.message, { type: "error" }); } };
   const navigateFromDashboard = (target) => {
     if (["阶段关卡", "关键词", "Listing 分析"].includes(target)) openProduct(activeProductId, target);
-    else if (target === "任务与复盘") { setWorkspaceOpen(false); setMenu("任务与复盘"); }
+    else if (target === "任务与复盘") { setWorkspaceOpen(false); setMenu("任务与复盘"); setUrlState({ view: "tasks", product: "", tab: "", scope: "" }, { pathname: "/tasks" }); }
   };
 
   let content;
-  if (workspaceOpen && overview) content = <ProductWorkspace overview={overview} tab={tab} setTab={setTab} products={data.products} members={data.teamMembers} onBack={() => { setWorkspaceOpen(false); setMenu("产品项目"); }} onEditProduct={() => openEntity("product", overview.product)} onRollbackHistory={rollbackHistory} onEditGate={(gate) => openEntity("gate", gate)} onCompleteGate={(gate) => updateGate(gate, "已完成")} onResetGate={(gate) => updateGate(gate, "待完成")} onTransition={transition} onRollbackStage={rollbackStage} onCreateSelection={() => openEntity("selection", {}, { marketplace: product.marketplace, owner: product.owner, stage: "调研", project_type: "新品选品", conclusion: "待定" })} onEditSelection={(record) => openEntity("selection", record)} onCreateListing={(record = {}) => openEntity("listing", record, { marketplace: product.marketplace, source_system: "manual", adoption_status: "draft" })} onEditListing={(record) => openEntity("listing", record)} onCreateTask={() => openEntity("task", {}, { assignee: product.owner, priority: "中", status: "待处理", task_type: "研究" })} onCreateDecision={() => openEntity("decision", {}, { owner: product.owner, decision_type: "经营" })} onEditTask={(record) => openEntity("task", record)} onEditDecision={(record) => openEntity("decision", record)} onCreateKeyword={() => openEntity("keyword", {}, { marketplace: product.marketplace, ad_status: "未投放", listing_placement: "未布局" })} notify={notify} onRefresh={refreshAll}/>;
+  if (workspaceOpen && overview) content = <ProductWorkspace overview={overview} tab={tab} setTab={(nextTab) => { setTab(nextTab); setUrlState({ tab: nextTab }, { pathname: `/products/${activeProductId}` }); }} products={data.products} members={data.teamMembers} currentMember={data.currentMember} onBack={() => { setWorkspaceOpen(false); setMenu("产品项目"); setUrlState({ view: "home", product: "", tab: "" }, { pathname: "/" }); }} onEditProduct={() => openEntity("product", overview.product)} onRollbackHistory={rollbackHistory} onEditGate={(gate) => openEntity("gate", gate)} onCompleteGate={completeGate} onResetGate={(gate) => updateGate(gate, "待完成")} onTransition={transition} onRollbackStage={rollbackStage} onCreateSelection={() => openEntity("selection", {}, { marketplace: product.marketplace, owner: product.owner, stage: "调研", project_type: "新品选品", conclusion: "待定" })} onEditSelection={(record) => openEntity("selection", record)} onCreateListing={(record = {}) => openEntity("listing", record, { marketplace: product.marketplace, source_system: "manual", adoption_status: "draft" })} onEditListing={(record) => openEntity("listing", record)} onCreateTask={() => openEntity("task", {}, { assignee: product.owner, priority: "中", status: "待处理", task_type: "研究" })} onCreateDecision={() => openEntity("decision", {}, { owner: product.owner, decision_type: "经营" })} onEditTask={(record) => openEntity("task", record)} onEditDecision={(record) => openEntity("decision", record)} onCreateKeyword={() => openEntity("keyword", {}, { marketplace: product.marketplace, ad_status: "未投放", listing_placement: "未布局" })} notify={notify} onRefresh={refreshAll}/>;
   else if (menu === "决策首页") content = <DecisionDashboard products={data.products} overview={overview} onOpenProduct={openProduct} onGo={navigateFromDashboard}/>;
   else if (menu === "产品项目") content = <ProductProjects products={data.products} onOpen={openProduct} onCreate={() => openEntity("product", {}, { stage: "选品中", risk_status: "正常", owner: data.teamMembers.find((item) => item.status === "启用")?.name || "未分配" })} onDelete={(record) => deleteEntity("product", record)}/>;
   else if (menu === "分析中心") content = <AnalysisCenter onOpenProduct={openProduct} notify={notify}/>;
-  else if (menu === "任务与复盘") content = <TaskReviewCenter tasks={data.tasks} decisions={data.decisions} products={data.products} members={data.teamMembers} onCreateTask={() => openEntity("task", {}, { assignee: product?.owner, priority: "中", status: "待处理", task_type: "研究" })} onCreateDecision={() => openEntity("decision", {}, { owner: product?.owner, decision_type: "经营" })} onEditTask={(record) => openEntity("task", record)} onEditDecision={(record) => openEntity("decision", record)}/>;
+  else if (menu === "任务与复盘") content = <TaskReviewCenter tasks={data.tasks} decisions={data.decisions} products={data.products} members={data.teamMembers} currentMember={data.currentMember} initialScope={urlState.scope} onScopeChange={(scope) => setUrlState({ view: "tasks", scope }, { pathname: "/tasks" })} onCreateTask={() => openEntity("task", {}, { assignee: product?.owner, priority: "中", status: "待处理", task_type: "研究" })} onCreateDecision={() => openEntity("decision", {}, { owner: product?.owner, decision_type: "经营" })} onEditTask={(record) => openEntity("task", record)} onEditDecision={(record) => openEntity("decision", record)}/>;
   else if (menu === "数据接入") content = <DataImportCenter products={data.products} activeProductId={activeProductId} onRefresh={refreshAll} notify={notify} onConfirmRollback={(batch, action) => setConfirm({ title: `回滚导入批次 #${batch.id}`, message: "回滚会删除该批次新建的快照，并恢复被覆盖的旧版本。是否继续？", confirmText: "确认回滚", destructive: false, action })}/>;
-  else content = <SystemSettingsPanel settings={data.systemSettings} members={data.teamMembers} classifier={classifier} onSave={saveSettings} onCreateMember={() => openEntity("member", {}, { status: "启用" })} onEditMember={(record) => openEntity("member", record)} onDeleteMember={(record) => deleteEntity("member", record)}/>;
+  else content = <SystemSettingsPanel settings={data.systemSettings} members={data.teamMembers} currentMember={data.currentMember} classifier={classifier} onSave={saveSettings} onCreateMember={() => openEntity("member", {}, { status: "启用" })} onEditMember={(record) => openEntity("member", record)} onDeleteMember={(record) => deleteEntity("member", record)}/>;
 
   return (
     <div className={`app-shell ${collapsed ? "sidebar-collapsed" : ""}`}>
-      <aside className="sidebar"><div className="brand-mark"><Boxes size={21}/></div><nav>{navigationItems.map(([label, Icon]) => <button key={label} className={`nav-item ${!workspaceOpen && menu === label ? "selected" : ""}`} onClick={() => { setWorkspaceOpen(false); setMenu(label); }}><Icon size={20}/><span>{label}</span></button>)}</nav><button className={`nav-item settings ${!workspaceOpen && menu === "系统设置" ? "selected" : ""}`} onClick={() => { setWorkspaceOpen(false); setMenu("系统设置"); }}><Settings size={20}/><span>系统设置</span></button><button className="collapse" onClick={() => setCollapsed((value) => !value)}>{collapsed ? "››" : "‹‹"}&nbsp;&nbsp;<span>{collapsed ? "展开" : "收起"}</span></button></aside>
-      <main className="main-area">{notice && <div className="notice">{notice}<button onClick={() => setNotice("")}>×</button></div>}{content}</main>
-      {modal && entityConfig && <EntityFormModal title={`${modal.record?.id ? "编辑" : "新建"}${({ product: "产品项目", task: "任务", decision: "决策", selection: "研究项目", listing: "Listing 版本", gate: "阶段关卡", keyword: "关键词", member: "成员" })[modal.kind]}`} record={modal.record} fields={entityConfig} members={data.teamMembers} onClose={() => setModal(null)} onSubmit={submitEntity} onDelete={modal.record?.id && modal.kind !== "gate" ? () => deleteEntity(modal.kind, modal.record) : undefined}/>}
+      <aside className="sidebar"><div className="brand-mark"><Boxes size={21}/></div><nav>{navigationItems.map(([label, Icon]) => <button key={label} className={`nav-item ${!workspaceOpen && menu === label ? "selected" : ""}`} onClick={() => { setWorkspaceOpen(false); setMenu(label); const path = label === "任务与复盘" ? "/tasks" : label === "数据接入" ? "/imports" : "/"; setUrlState({ view: label === "任务与复盘" ? "tasks" : label === "数据接入" ? "imports" : "home", product: "", tab: "", scope: "" }, { pathname: path }); }}><Icon size={20}/><span>{label}</span></button>)}</nav><button className={`nav-item settings ${!workspaceOpen && menu === "系统设置" ? "selected" : ""}`} onClick={() => { setWorkspaceOpen(false); setMenu("系统设置"); setUrlState({ view: "settings", product: "", tab: "", scope: "" }, { pathname: "/" }); }}><Settings size={20}/><span>系统设置</span></button><button className="collapse" onClick={() => setCollapsed((value) => !value)}>{collapsed ? "››" : "‹‹"}&nbsp;&nbsp;<span>{collapsed ? "展开" : "收起"}</span></button></aside>
+      <main className="main-area">{content}</main>
+      {modal && entityConfig && <EntityFormModal title={modal.kind === "gateCompletion" ? "确认完成必填关卡" : `${modal.record?.id ? "编辑" : "新建"}${({ product: "产品项目", task: "任务", decision: "决策", selection: "研究项目", listing: "Listing 版本", gate: "阶段关卡", keyword: "关键词", member: "成员" })[modal.kind]}`} record={modal.record} fields={entityConfig} members={data.teamMembers} onClose={() => setModal(null)} onSubmit={submitEntity} onDelete={modal.record?.id && modal.kind !== "gate" && modal.kind !== "gateCompletion" ? () => deleteEntity(modal.kind, modal.record) : undefined}/>}
       {confirm && <ConfirmModal title={confirm.title} message={confirm.message} confirmText={confirm.confirmText} destructive={confirm.destructive !== false} onClose={() => setConfirm(null)} onConfirm={async () => { const action = confirm.action; setConfirm(null); await action(); }}/>}
     </div>
   );

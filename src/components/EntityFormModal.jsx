@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Modal from "./Modal";
 
 const activeMemberOptions = (members, current) => [...new Set([...members.filter((item) => item.status === "启用").map((item) => item.name), current].filter(Boolean))];
@@ -6,6 +6,9 @@ const activeMemberOptions = (members, current) => [...new Set([...members.filter
 export default function EntityFormModal({ title, record = {}, fields, members = [], submitText = "保存", onClose, onSubmit, onDelete }) {
   const [imageUrl, setImageUrl] = useState(record.image_url || "");
   const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [discardWarning, setDiscardWarning] = useState(false);
+  useEffect(() => { setImageUrl(record.image_url || ""); setDirty(false); setDiscardWarning(false); }, [record]);
   const submit = async (event) => {
     event.preventDefault();
     setBusy(true);
@@ -20,8 +23,8 @@ export default function EntityFormModal({ title, record = {}, fields, members = 
     reader.readAsDataURL(file);
   };
   return (
-    <Modal title={title} onClose={onClose} wide={fields.length > 10}>
-      <form className="form entity-form" onSubmit={submit}>
+    <Modal title={title} onClose={onClose} wide={fields.length > 10} dirty={dirty} onDirtyClose={() => setDiscardWarning(true)}>
+      <form className="form entity-form" onSubmit={submit} onChange={() => { setDirty(true); setDiscardWarning(false); }}>
         <div className="entity-form-grid">{fields.map((field) => {
           const options = field.memberOptions ? activeMemberOptions(members, record[field.name]) : field.options;
           const defaultValue = record[field.name] ?? field.defaultValue ?? "";
@@ -32,7 +35,8 @@ export default function EntityFormModal({ title, record = {}, fields, members = 
                 : <input name={field.name} type={field.type || "text"} step={field.step} defaultValue={defaultValue} required={field.required} readOnly={field.readOnly} placeholder={field.placeholder}/>}
           </label>;
         })}</div>
-        <div className="modal-form-actions">{onDelete && <button type="button" className="danger-link" onClick={onDelete}>删除记录</button>}<button type="button" className="secondary" onClick={onClose}>取消</button><button className="primary" disabled={busy}>{busy ? "保存中…" : submitText}</button></div>
+        {discardWarning && <div className="form-discard-warning"><span>有未保存的修改。</span><button type="button" className="table-delete" onClick={onClose}>放弃修改</button></div>}
+        <div className="modal-form-actions">{onDelete && <button type="button" className="danger-link" onClick={onDelete}>删除记录</button>}<button type="button" className="secondary" onClick={() => dirty ? setDiscardWarning(true) : onClose()}>取消</button><button className="primary" disabled={busy}>{busy ? "保存中…" : submitText}</button></div>
       </form>
     </Modal>
   );

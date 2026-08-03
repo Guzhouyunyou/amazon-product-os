@@ -71,6 +71,14 @@ async function main() {
     const firstRun = await request(baseUrl, `/api/keyword-runs/${runId}?productId=${product.id}`);
     assert.equal(firstRun.body.classifications[0].ai_primary_category, "attribute_exact");
     assert.equal(firstRun.body.classifications[0].ai_translation_zh, "黑色亚克力卡牌展示架");
+    assert.equal(firstRun.body.classifications[0].ai_market_note, "");
+    const scored = await request(baseUrl, `/api/products/${product.id}/keywords/recalculate-scores`, { method: "POST", body: JSON.stringify({}) });
+    assert.equal(scored.response.status, 200);
+    assert.ok(scored.body.recalculatedCount >= 1);
+    const scoredWorkbench = await request(baseUrl, `/api/products/${product.id}/keyword-workbench`);
+    const scoredKeyword = scoredWorkbench.body.keywords.find((item) => item.id === keywordId);
+    assert.equal(typeof scoredKeyword.semantic_priority_score, "number");
+    assert.equal(scoredKeyword.score_explanation.version, "kw-priority-v2");
     assert.equal((await request(baseUrl, `/api/keyword-runs/${runId}?productId=${otherProduct.id}`)).response.status, 404);
 
     const accepted = await request(baseUrl, `/api/keywords/${keywordId}/classification/accept`, { method: "POST", body: JSON.stringify({ reviewer: "测试员" }) });
@@ -94,6 +102,11 @@ async function main() {
     assert.equal(rejected.body.classification.ai_primary_category, "adjacent_category");
     const afterReject = await request(baseUrl, `/api/products/${product.id}/keyword-workbench`);
     assert.equal(afterReject.body.keywords.find((item) => item.id === rejectKeyword.body.id).ad_status, "未投放");
+    assert.equal(afterReject.body.keywords.find((item) => item.id === rejectKeyword.body.id).classification.review_status, "rejected");
+    const selectedRecalculation = await request(baseUrl, `/api/products/${product.id}/keywords/recalculate-scores`, { method: "POST", body: JSON.stringify({ keywordIds: [keywordId] }) });
+    assert.equal(selectedRecalculation.response.status, 200);
+    assert.equal(selectedRecalculation.body.recalculatedCount, 1);
+    assert.equal((await request(baseUrl, `/api/products/${product.id}/keyword-workbench`)).body.keywords.find((item) => item.id === keywordId).classification.review_status, "modified");
 
     const bulkKeyword = await request(baseUrl, "/api/records/keywords", { method: "POST", body: JSON.stringify({ product_id: product.id, keyword: "white card display stand", marketplace: product.marketplace, ad_status: "未投放" }) });
     await request(baseUrl, `/api/products/${product.id}/keywords/analyze`, { method: "POST", body: JSON.stringify({ keywordIds: [bulkKeyword.body.id] }) });

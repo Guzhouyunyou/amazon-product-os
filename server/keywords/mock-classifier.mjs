@@ -29,6 +29,16 @@ function translationFor(keyword) {
   return "";
 }
 
+function marketNoteFor(keyword) {
+  const market = keyword.market_metrics;
+  const competitor = keyword.competitor_visibility;
+  const notes = [];
+  if (Number.isFinite(Number(market?.monthly_search_volume))) notes.push(`月搜索量为 ${Number(market.monthly_search_volume).toLocaleString("en-US")}`);
+  if (Number.isFinite(Number(competitor?.organic_rank))) notes.push(`来源 ASIN 自然排名第 ${Number(competitor.organic_rank)}`);
+  if (Number.isFinite(Number(competitor?.ad_rank))) notes.push(`广告排名第 ${Number(competitor.ad_rank)}`);
+  return notes.length ? `${notes.join("，")}，仅供人工评估商业价值。` : "";
+}
+
 export function classifyKeywords({ context, keywords }) {
   const contextComplete = Boolean(context?.standard_name?.trim() && context?.product_form?.trim());
   return keywords.map((keyword) => {
@@ -50,6 +60,6 @@ export function classifyKeywords({ context, keywords }) {
     } else {
       classification = result({ reviewRequired: true });
     }
-    return { keywordId: keyword.id, ...classification, roots, translationZh: translationFor(keyword.keyword) };
+    return { keywordId: keyword.id, ...classification, roots, translationZh: translationFor(keyword.keyword), marketNote: marketNoteFor(keyword) };
   });
 }

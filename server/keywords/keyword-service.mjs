@@ -70,15 +70,23 @@ export function aggregateAdMetrics(keyword, adSearchTerms) {
 }
 
 export function calculateResearchPriorityScore({ primaryCategory, relevanceLevel, purchaseIntentLevel, productFit, searchVolumeTier, competition, negativeLevel }) {
+  // Kept as a compatibility wrapper for older callers. Market fields are
+  // intentionally ignored: semantic priority must only use semantic inputs.
+  return calculateSemanticPriorityScore({ primaryCategory, relevanceLevel, purchaseIntentLevel, productFit, negativeLevel });
+}
+
+export function calculateSemanticPriorityScore({ primaryCategory, relevanceLevel, purchaseIntentLevel, productFit, negativeLevel }) {
   if (primaryCategory === "irrelevant") return 0;
-  const fitScores = { exact: 20, mostly: 16, conditional: 10, possible: 5, not_fit: 0 };
-  const volumeScores = { S: 15, A: 12, B: 9, C: 6, D: 3, unknown: 0 };
-  const competitionScores = { "低": 10, "中": 6, "高": 3, unknown: 5 };
+  const fitScores = { exact: 30, mostly: 24, conditional: 15, possible: 8, not_fit: 0 };
+  const categoryScores = { core_exact: 20, attribute_exact: 16, object_spec: 10, scenario_function_audience: 5, adjacent_category: -5, competitor_brand: -10, exploration: -15, irrelevant: -60 };
   const negativeScores = { none: 0, watch: -5, candidate: -25, strong: -60 };
-  const raw = Number(relevanceLevel || 0) * 6 + Math.max(0, Number(purchaseIntentLevel || 1) - 1) * 5 +
-    (fitScores[productFit] ?? 0) + (volumeScores[searchVolumeTier] ?? 0) + (competitionScores[competition] ?? 5) + (negativeScores[negativeLevel] ?? 0);
-  const capped = Number(relevanceLevel) <= 1 || productFit === "not_fit" ? Math.min(raw, 10) : raw;
-  return Math.max(0, Math.min(100, Math.round(capped)));
+  let result = Number(relevanceLevel || 0) * 6 + Math.max(0, Number(purchaseIntentLevel || 1) - 1) * 5 +
+    (fitScores[productFit] ?? 0) + (categoryScores[primaryCategory] ?? 0) + (negativeScores[negativeLevel] ?? 0);
+  if (Number(relevanceLevel) <= 0) result = Math.min(result, 5);
+  else if (Number(relevanceLevel) <= 1) result = Math.min(result, 10);
+  if (primaryCategory === "irrelevant" || productFit === "not_fit") result = Math.min(result, 10);
+  if (negativeLevel === "strong") result = Math.min(result, 5);
+  return Math.max(0, Math.min(100, Math.round(result)));
 }
 
 export function validateClassification(item) {
